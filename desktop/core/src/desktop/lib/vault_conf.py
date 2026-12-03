@@ -148,7 +148,7 @@ def init_vault_config(vault_config: dict) -> VaultConfig:
 
         verify = vault_config.get('verify')
         if verify is None or verify == '':
-            verify = SSL_CACERTS.get() or True
+            verify = SSL_CACERTS.get() or False
         else:
             verify = coerce_vault_verify(verify)
         VAULT_CONFIG = VaultConfig(**dict(vault_config, verify=verify))

@@ -3226,7 +3226,8 @@ VAULT = ConfigSection(
       type=coerce_vault_verify,
       help='Either a boolean to indicate whether TLS verification should be performed when sending requests to Vault, '
            'or a string pointing at the CA bundle to use for verification. '
-           'When unset or empty, use desktop.ssl_cacerts or the default Requests CA bundle.'
+           'When unset or empty, use desktop.ssl_cacerts. '
+           'If neither is configured, TLS verification is disabled.'
     ),
     CERT=Config(
       key='cert',

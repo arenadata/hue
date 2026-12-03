@@ -26,8 +26,8 @@ class TestVaultTLSConfiguration:
   @pytest.mark.parametrize('verify, shared_ca, expected_verify', [
       (None, '/shared/ca.pem', '/shared/ca.pem'),
       ('', '/shared/ca.pem', '/shared/ca.pem'),
-      (None, '', True),
-      ('', '', True),
+      (None, '', False),
+      ('', '', False),
       ('/vault/ca.pem', '/shared/ca.pem', '/vault/ca.pem'),
       (True, '/shared/ca.pem', True),
       (False, '/shared/ca.pem', False),
