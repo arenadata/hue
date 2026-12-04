@@ -33,3 +33,26 @@ export const syncHandleCursor = (handle, source, fallbackRowCount) => {
     }
   }
 };
+
+/**
+ * Applies a fetch_result_data response to the snippet unless the result handle was replaced
+ * while the request was in flight, e.g. by a new execution of the same editor. Rendering such
+ * a stale response would show the rows of the old query, and its cursor would overwrite the
+ * cursor of the new handle, so the response is dropped.
+ *
+ * @param {Object} handleAtRequest - The result handle captured when the request was issued.
+ * @param {Object} currentHandle - The result handle of the snippet right now.
+ * @param {Object} response - The payload of the fetch_result_data response (data.result).
+ * @param {number} rows - The requested row count, passed through to loadData.
+ * @param {Object} snippet - The snippet view model carrying showExecutionAnalysis and loadData.
+ * @returns {boolean} Whether the response was applied.
+ */
+export const applyFetchedResult = (handleAtRequest, currentHandle, response, rows, snippet) => {
+  if (handleAtRequest !== currentHandle) {
+    return false;
+  }
+  snippet.showExecutionAnalysis(true);
+  snippet.loadData(response, rows);
+  syncHandleCursor(currentHandle, response);
+  return true;
+};

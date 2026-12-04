@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { syncHandleCursor } from './snippetResultHandle';
+import { applyFetchedResult, syncHandleCursor } from './snippetResultHandle';
 
 describe('syncHandleCursor', () => {
   it('should copy next_uri and row_count from an intermediate result page', () => {
@@ -60,5 +60,71 @@ describe('syncHandleCursor', () => {
     expect(() => syncHandleCursor(undefined, undefined)).not.toThrow();
     expect(() => syncHandleCursor({ next_uri: 'keep' }, null)).not.toThrow();
     expect(() => syncHandleCursor({ next_uri: 'keep' }, undefined)).not.toThrow();
+  });
+});
+
+describe('applyFetchedResult', () => {
+  const staleResponse = {
+    next_uri: 'https://trino/v1/statement/executed/old/2',
+    row_count: 100
+  };
+  const makeSnippet = () => ({
+    showExecutionAnalysis: jest.fn(),
+    loadData: jest.fn()
+  });
+
+  it('should apply the response and sync the cursor when the handle is unchanged', () => {
+    const handle = { next_uri: 'https://trino/v1/statement/executed/old/1', row_count: 0 };
+    const snippet = makeSnippet();
+
+    const applied = applyFetchedResult(handle, handle, staleResponse, 100, snippet);
+
+    expect(applied).toBe(true);
+    expect(snippet.showExecutionAnalysis).toHaveBeenCalledWith(true);
+    expect(snippet.loadData).toHaveBeenCalledWith(staleResponse, 100);
+    expect(handle.next_uri).toBe('https://trino/v1/statement/executed/old/2');
+    expect(handle.row_count).toBe(100);
+  });
+
+  it('should drop the response when a new execution replaced the handle', () => {
+    const handleAtRequest = { next_uri: 'https://trino/v1/statement/executed/old/1', row_count: 0 };
+    const currentHandle = { next_uri: 'https://trino/v1/statement/executed/new/1', row_count: 0 };
+    const snippet = makeSnippet();
+
+    const applied = applyFetchedResult(handleAtRequest, currentHandle, staleResponse, 100, snippet);
+
+    expect(applied).toBe(false);
+    expect(snippet.loadData).not.toHaveBeenCalled();
+    expect(snippet.showExecutionAnalysis).not.toHaveBeenCalled();
+    expect(currentHandle.next_uri).toBe('https://trino/v1/statement/executed/new/1');
+    expect(currentHandle.row_count).toBe(0);
+  });
+
+  it('should drop the response when the handle appeared only after the request was issued', () => {
+    const snippet = makeSnippet();
+
+    const applied = applyFetchedResult(undefined, { row_count: 0 }, staleResponse, 100, snippet);
+
+    expect(applied).toBe(false);
+    expect(snippet.loadData).not.toHaveBeenCalled();
+  });
+
+  it('should apply the response when no handle existed at request time and none exists now', () => {
+    const snippet = makeSnippet();
+
+    const applied = applyFetchedResult(undefined, undefined, staleResponse, 100, snippet);
+
+    expect(applied).toBe(true);
+    expect(snippet.loadData).toHaveBeenCalledWith(staleResponse, 100);
+  });
+
+  it('should drop the response when the handle was cleared while the request was in flight', () => {
+    const handleAtRequest = { next_uri: 'https://trino/v1/statement/executed/old/1', row_count: 0 };
+    const snippet = makeSnippet();
+
+    const applied = applyFetchedResult(handleAtRequest, undefined, staleResponse, 100, snippet);
+
+    expect(applied).toBe(false);
+    expect(snippet.loadData).not.toHaveBeenCalled();
   });
 });

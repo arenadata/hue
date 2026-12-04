@@ -28,7 +28,7 @@ import huePubSub from 'utils/huePubSub';
 import { getFromLocalStorage, setInLocalStorage } from 'utils/storageUtils';
 import Result from 'apps/notebook/result';
 import Session from 'apps/notebook/session';
-import { syncHandleCursor } from 'apps/notebook/snippetResultHandle';
+import { applyFetchedResult, syncHandleCursor } from 'apps/notebook/snippetResultHandle';
 import { getStatementsParser } from 'parse/utils';
 import { SHOW_EVENT as SHOW_GIST_MODAL_EVENT } from 'ko/components/ko.shareGistModal';
 import { cancelActiveRequest } from 'api/apiUtils';
@@ -2174,7 +2174,8 @@ class Snippet {
           startLongOperationTimeout();
           self.isFetchingData = true;
           hueAnalytics.log('notebook', 'fetchResult/' + rows + '/' + startOver);
-          $.post(
+          const handleAtRequest = self.result.handle();
+          const request = $.post(
             '/notebook/api/fetch_result_data',
             {
               notebook: komapping.toJSON(notebook.getContext()),
@@ -2183,13 +2184,14 @@ class Snippet {
               startOver: startOver
             },
             data => {
-              stopLongOperationTimeout();
               data = JSON.bigdataParse(data);
+              if (self.result.handle() !== handleAtRequest) {
+                // A new execution replaces the result handle, so a response for the old one is stale.
+                return;
+              }
+              stopLongOperationTimeout();
               if (data.status === 0) {
-                self.showExecutionAnalysis(true);
-                self.loadData(data.result, rows);
-
-                syncHandleCursor(self.result.handle(), data.result);
+                applyFetchedResult(handleAtRequest, self.result.handle(), data.result, rows, self);
               } else {
                 self._ajaxError(data, () => {
                   self.isFetchingData = false;
@@ -2199,14 +2201,19 @@ class Snippet {
               }
             },
             'text'
-          )
-            .fail((xhr, textStatus, errorThrown) => {
-              if (xhr.status !== 502) {
+          );
+          self.lastFetchResultDataRequest = request;
+          request
+            .fail((xhr, textStatus) => {
+              if (textStatus !== 'abort' && xhr.status !== 502) {
                 huePubSub.publish(GLOBAL_ERROR_TOPIC, { message: xhr.responseText });
               }
             })
             .always(() => {
-              self.isFetchingData = false;
+              if (self.lastFetchResultDataRequest === request) {
+                self.isFetchingData = false;
+                stopLongOperationTimeout();
+              }
             });
         } else {
           huePubSub.publish('editor.snippet.result.normal', self);
@@ -2525,6 +2532,9 @@ class Snippet {
         window.clearTimeout(self.checkStatusTimeout);
         self.checkStatusTimeout = null;
       }
+
+      cancelActiveRequest(self.lastFetchResultDataRequest);
+      stopLongOperationTimeout();
     };
 
     self.getLogs = function () {
