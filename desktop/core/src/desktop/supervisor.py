@@ -169,11 +169,16 @@ class Supervisor(threading.Thread):
       self.state = Supervisor.ERROR
 
 
-def shutdown(sups):
+def shutdown(sups, exit_code=1):
   global SHOULD_STOP
   SHOULD_STOP = True
 
   LOG.warning("Supervisor shutting down!")
+
+  # A second signal while cleaning up would raise out of the wait below and
+  # skip the SIGKILL escalation, leaving the children behind.
+  for sig in (signal.SIGTERM, signal.SIGINT):
+    signal.signal(sig, signal.SIG_IGN)
 
   for pid in CHILD_PIDS:
     try:
@@ -200,11 +205,16 @@ def shutdown(sups):
       except OSError:
         pass
 
-  sys.exit(1)
+  sys.exit(exit_code)
+
+
+class _StopRequested(SystemExit):
+  """Raised by sig_handler so a signal stop is distinguishable from any other exit."""
+  pass
 
 
 def sig_handler(signum, frame):
-  raise SystemExit("Signal %d received. Exiting" % signum)
+  raise _StopRequested("Signal %d received. Exiting" % signum)
 
 
 def parse_args():
@@ -341,6 +351,12 @@ def main():
   # Log statements before this point goes to stderr.
   _init_log(log_dir)
 
+  # python-daemon installs sig_handler for SIGTERM in daemon mode only; in the
+  # foreground, how the containers run Hue, route SIGTERM through the same
+  # shutdown path SIGINT already takes.
+  if not options.daemonize:
+    signal.signal(signal.SIGTERM, sig_handler)
+
   sups = []
   try:
     for name, supervisee in get_supervisees().items():
@@ -366,9 +382,19 @@ def main():
       sups.append(sup)
 
     wait_loop(sups, options)
+  except (KeyboardInterrupt, _StopRequested):
+    LOG.info("Stop requested by signal")
+    shutdown(sups, exit_code=0)  # shutdown() exits the process
+  except SystemExit:
+    # shutdown() raises SystemExit itself (give-up path via wait_loop): one clean
+    # shutdown already ran, keep its non-zero code. A foreign sys.exit is not a
+    # requested stop either.
+    if not SHOULD_STOP:
+      shutdown(sups, exit_code=1)  # shutdown() exits the process
+    raise
   except BaseException as ex:
     LOG.exception("Exception in supervisor main loop")
-    shutdown(sups)  # shutdown() exits the process
+    shutdown(sups, exit_code=1)  # shutdown() exits the process
 
   return 0
 
