@@ -1,4 +1,4 @@
 #!/bin/sh
 
 ./build/env/bin/hue migrate
-./build/env/bin/supervisor
+exec ./build/env/bin/supervisor
