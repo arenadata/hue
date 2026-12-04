@@ -374,6 +374,10 @@ class TrinoApi(Api):
 
     return {'status': 0}
 
+  def cancel(self, notebook, snippet):
+    """Cancels the query, which Trino does when the next URI of the query is deleted."""
+    return self.close_statement(notebook, snippet)
+
   def close_session(self, session):
     self._remove_session_info_from_user()
 

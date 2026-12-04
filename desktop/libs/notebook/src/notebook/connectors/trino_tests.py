@@ -154,6 +154,23 @@ class TestTrinoApi(TestCase):
     assert result['status'] == 'available'
     assert result['next_uri'] == 'http://url'
 
+  def test_cancel(self):
+    """Cancel deletes the next URI of the running query, which is how Trino cancels it."""
+    mock_trino_request = MagicMock()
+    self.trino_api.trino_request = mock_trino_request
+
+    next_uri = 'https://example.com:8080/v1/statement/executing/20240101_0/1'
+    assert self.trino_api.cancel({}, {'result': {'handle': {'next_uri': next_uri}}}) == {'status': 0}
+    mock_trino_request.delete.assert_called_once_with(next_uri)
+
+  def test_cancel_without_next_uri(self):
+    """Cancel of a query without a next URI has nothing to delete and reports a failure."""
+    mock_trino_request = MagicMock()
+    self.trino_api.trino_request = mock_trino_request
+
+    assert self.trino_api.cancel({}, {'result': {'handle': {'next_uri': None}}}) == {'status': -1}
+    mock_trino_request.delete.assert_not_called()
+
   def test_execute(self):
     with patch('notebook.connectors.trino.TrinoQuery') as TrinoQuery:
       # Mock TrinoQuery object and its methods
