@@ -188,6 +188,11 @@ def argprocessing(args=[], options={}):
   worker_tmp_dir = os.environ.get("HUE_CONF_DIR", get_desktop_root("conf"))
   if not worker_tmp_dir:
     worker_tmp_dir = "/tmp"
+  elif not os.access(worker_tmp_dir, os.W_OK):
+    # Gunicorn keeps the heartbeat file of each worker in this directory, and the private key
+    # without passphrase below. The configuration directory is read-only on a container with
+    # a read-only root file system and its configuration mounted from a Secret.
+    worker_tmp_dir = tempfile.gettempdir()
   options['worker_tmp_dir'] = worker_tmp_dir
   if conf.SSL_CERTIFICATE.get() and conf.SSL_PRIVATE_KEY.get():
     ssl_password = str.encode(conf.get_ssl_password()) if conf.get_ssl_password() is not None else None
