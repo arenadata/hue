@@ -21,6 +21,7 @@ from unittest import mock
 
 import pytest
 from hvac.exceptions import Forbidden, Unauthorized
+from requests import Response
 
 from desktop.lib import vault_client
 from desktop.lib.vault_client import VaultClient, VaultSecretResolver
@@ -51,6 +52,25 @@ def fake_hvac_client():
   with mock.patch.object(vault_client, 'hvac') as hvac_mock:
     hvac_mock.Client.return_value.adapter.post.return_value = dict(LOGIN_OK)
     yield hvac_mock.Client.return_value
+
+
+class TestTLSVerification:
+
+  @pytest.mark.parametrize('verify, expected_verify', [
+      (None, True), (True, True), (False, False), ('/etc/hue/ca.pem', '/etc/hue/ca.pem')])
+  def test_passes_configured_verify_to_requests(self, verify, expected_verify, monkeypatch):
+    monkeypatch.delenv('REQUESTS_CA_BUNDLE', raising=False)
+    monkeypatch.delenv('CURL_CA_BUNDLE', raising=False)
+    config = VaultConfig(url='https://vault.corp:8200', token='tok', verify=verify)
+    response = Response()
+    response.status_code = 200
+    response._content = b'{}'
+
+    with mock.patch('requests.Session.send', return_value=response) as send:
+      client = VaultClient(config)
+      assert client._client.adapter.get('/v1/sys/health') == {}
+
+    assert send.call_args.kwargs['verify'] == expected_verify
 
 
 class TestKerberosLogin:

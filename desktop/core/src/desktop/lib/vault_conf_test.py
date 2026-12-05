@@ -17,7 +17,54 @@
 
 import pytest
 
+from desktop.lib import vault_conf
 from desktop.lib.vault_conf import VaultConfig
+
+
+class TestVaultTLSConfiguration:
+
+  @pytest.mark.parametrize('verify, shared_ca, expected_verify', [
+      (None, '/shared/ca.pem', '/shared/ca.pem'),
+      ('', '/shared/ca.pem', '/shared/ca.pem'),
+      (None, '', False),
+      ('', '', False),
+      ('/vault/ca.pem', '/shared/ca.pem', '/vault/ca.pem'),
+      (True, '/shared/ca.pem', True),
+      (False, '/shared/ca.pem', False),
+      ('true', '/shared/ca.pem', True),
+      ('false', '/shared/ca.pem', False),
+  ])
+  def test_verify_overrides_shared_ca(self, verify, shared_ca, expected_verify, monkeypatch):
+    from desktop import conf
+
+    monkeypatch.setattr(vault_conf, 'VAULT_CONFIG', None)
+    monkeypatch.setattr(conf.SSL_CACERTS, 'get', lambda: shared_ca)
+    settings = {'url': 'https://vault.corp:8200', 'token': 'tok', 'verify': verify}
+    original = settings.copy()
+
+    config = vault_conf.get_vault_config(settings)
+
+    assert config.verify == expected_verify
+    assert settings == original
+
+  def test_missing_verify_uses_shared_ca(self, monkeypatch):
+    from desktop import conf
+
+    monkeypatch.setattr(vault_conf, 'VAULT_CONFIG', None)
+    monkeypatch.setattr(conf.SSL_CACERTS, 'get', lambda: '/shared/ca.pem')
+
+    config = vault_conf.get_vault_config({'url': 'https://vault.corp:8200', 'token': 'tok'})
+
+    assert config.verify == '/shared/ca.pem'
+
+  def test_verify_default_is_unset(self):
+    from desktop import conf
+
+    restore = conf.VAULT.VERIFY_SSL.set_for_testing(present=False)
+    try:
+      assert conf.VAULT.VERIFY_SSL.get() is None
+    finally:
+      restore()
 
 
 class TestVaultConfigKerberos:

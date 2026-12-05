@@ -172,6 +172,7 @@ class VaultClient:
                 )
             )
             session = Session()
+            session.verify = self.config.verify if self.config.verify is not None else session.verify
             session.mount("http://", adapter)
             session.mount("https://", adapter)
 
