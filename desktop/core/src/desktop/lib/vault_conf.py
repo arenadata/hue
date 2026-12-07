@@ -144,7 +144,14 @@ def init_vault_config(vault_config: dict) -> VaultConfig:
     global VAULT_CONFIG
 
     if not VAULT_CONFIG:
-        VAULT_CONFIG = VaultConfig(**vault_config)
+        from desktop.conf import SSL_CACERTS, coerce_vault_verify
+
+        verify = vault_config.get('verify')
+        if verify is None or verify == '':
+            verify = SSL_CACERTS.get() or False
+        else:
+            verify = coerce_vault_verify(verify)
+        VAULT_CONFIG = VaultConfig(**dict(vault_config, verify=verify))
 
     return VAULT_CONFIG
 
