@@ -65,7 +65,6 @@ ADD supervisor-files/hue_ktrenewer.conf /etc/supervisor.d/
 ADD supervisor-files/hue_loglistener.conf /etc/supervisor.d/
 ADD supervisor-files/hue_celery.conf /etc/supervisor.d/
 ADD supervisor-files/hue_redis.conf /etc/supervisor.d/
-ADD supervisor-files/hue_temp_cleanup.conf /etc/supervisor.d/
 RUN chown -R ${HUEUSER}:${HUEUSER} /etc/supervisord.conf && chown -R ${HUEUSER}:${HUEUSER} /etc/supervisor.d
 
 # Remove chardet package
