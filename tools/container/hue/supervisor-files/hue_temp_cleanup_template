@@ -1,7 +1,7 @@
 [program:hue_temp_cleanup]
 directory=${HUE_HOME}
 command=${HUE_HOME}/hue.sh temp_cleanup
-autostart=true
+autostart=false
 startretries=3
 stdout_logfile=/dev/stdout
 stdout_logfile_maxbytes=0

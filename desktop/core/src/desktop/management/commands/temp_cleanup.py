@@ -30,6 +30,7 @@ class Command(BaseCommand):
     """
     Remove stale temporary files and directories created by Hue.
 
+    Set desktop.temp_cleanup.enabled=True to allow one-time and periodic cleanup.
     By default only artifacts owned by Hue and older than temp_cleanup.ttl_hours are removed.
     Use --legacy to also remove the anonymous tmp* Mako module directories left by older
     Hue versions. For a safe one-time cleanup, restart Hue first and then run this command.
@@ -90,6 +91,10 @@ class Command(BaseCommand):
     )
 
   def handle(self, *args, **options):
+    if not TEMP_CLEANUP.ENABLED.get():
+      self.stdout.write(self.style.WARNING('Temporary cleanup is disabled (temp_cleanup.enabled=False).'))
+      return
+
     ttl_hours = options['ttl_hours'] if options['ttl_hours'] is not None else TEMP_CLEANUP.TTL_HOURS.get()
     dry_run = options['dry_run'] if options['dry_run'] is not None else TEMP_CLEANUP.DRY_RUN.get()
     clean_legacy = options['legacy'] if options['legacy'] is not None else TEMP_CLEANUP.CLEAN_LEGACY_MAKO_DIRS.get()
@@ -111,10 +116,6 @@ class Command(BaseCommand):
       raise ValueError('--ttl-hours must not be negative')
 
     if options['loop']:
-      if not TEMP_CLEANUP.ENABLED.get():
-        self.stdout.write(self.style.WARNING('Temporary cleanup is disabled (temp_cleanup.enabled=False).'))
-        return
-
       interval_seconds = (
         options['interval_seconds'] if options['interval_seconds'] is not None else TEMP_CLEANUP.INTERVAL_SECONDS.get()
       )

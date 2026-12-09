@@ -2267,7 +2267,7 @@ TEMP_CLEANUP = ConfigSection(
   members=dict(
     ENABLED=Config(
       key='enabled',
-      default=True,
+      default=False,
       type=coerce_bool,
       help=_('Enable automatic cleanup of stale Hue temporary files and directories.')
     ),
