@@ -497,13 +497,13 @@ class HDFSfileUploadHandler(FileUploadHandler):
       raise StopFutureHandlers()
 
   def receive_data_chunk(self, raw_data, start):
-    LOG.debug("HDFSfileUploadHandler receive_data_chunk")
-
     if self._unsupported_destination:
       return raw_data
 
     if not self._activated:
       return raw_data
+
+    LOG.debug("HDFSfileUploadHandler receive_data_chunk")
 
     try:
       self._file.write(raw_data)
