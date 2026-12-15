@@ -591,3 +591,77 @@ def test_zombie_process_is_not_alive():
     assert not temp_cleanup._is_process_alive(child.pid)
   finally:
     child.wait()
+
+
+def test_cleanup_archive_tempdir_removes_old_zero_part(tmp_path):
+  archive = tmp_path / 'hue_uploads'
+  archive.mkdir()
+  zero_part = archive / '_0'
+  zero_part.write_text('old body\n')
+  _touch_old(zero_part)
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1)
+
+  assert str(zero_part) in removed
+  assert not zero_part.exists()
+
+
+def test_cleanup_archive_tempdir_keeps_fresh_zero_part(tmp_path):
+  archive = tmp_path / 'hue_uploads'
+  archive.mkdir()
+  zero_part = archive / '_0'
+  zero_part.write_text('fresh body\n')
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1)
+
+  assert str(zero_part) not in removed
+  assert zero_part.exists()
+
+
+def test_cleanup_archive_tempdir_unlinks_zero_part_symlink(tmp_path):
+  archive = tmp_path / 'hue_uploads'
+  archive.mkdir()
+  target = tmp_path / 'target'
+  target.write_text('keep\n')
+  zero_part = archive / '_0'
+  try:
+    os.symlink(str(target), str(zero_part))
+  except (OSError, NotImplementedError):
+    pytest.skip('symlinks are unavailable on this platform')
+
+  timestamp = time.time() - 2 * 3600
+  try:
+    os.utime(str(zero_part), (timestamp, timestamp), follow_symlinks=False)
+  except (NotImplementedError, OSError):
+    pytest.skip('setting symlink mtime is unavailable on this platform')
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1)
+
+  assert str(zero_part) in removed
+  assert not os.path.lexists(str(zero_part))
+  assert target.exists()
+
+
+def test_cleanup_archive_tempdir_refuses_zero_part_in_system_tempdir(tmp_path, monkeypatch):
+  zero_part = tmp_path / '_0'
+  zero_part.write_text('foreign body\n')
+  _touch_old(zero_part)
+  monkeypatch.setattr(temp_cleanup.tempfile, 'gettempdir', lambda: str(tmp_path))
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(tmp_path), ttl_hours=1)
+
+  assert removed == []
+  assert zero_part.exists()
+
+
+def test_cleanup_archive_tempdir_dry_run_reports_zero_part(tmp_path):
+  archive = tmp_path / 'hue_uploads'
+  archive.mkdir()
+  zero_part = archive / '_0'
+  zero_part.write_text('old body\n')
+  _touch_old(zero_part)
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1, dry_run=True)
+
+  assert str(zero_part) in removed
+  assert zero_part.exists()

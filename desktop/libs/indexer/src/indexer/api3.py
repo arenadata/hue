@@ -745,11 +745,22 @@ def excel_to_csv_file_name_change(path):
 
 def upload_local_file_drag_and_drop(request):
   response = {'status': -1, 'data': ''}
+  upload_file = request.FILES.get('file')
+  if upload_file is None:
+    response['data'] = 'No file provided'
+    return JsonResponse(response, status=400)
+  if not upload_file.size:
+    response['data'] = 'File is empty'
+    return JsonResponse(response, status=400)
+
   form = UploadLocalFileForm(request.POST, request.FILES)
 
   if form.is_valid():
     resp = upload_local_file(request)
     json_data = json.loads(resp.content)
+    if resp.status_code >= 400:
+      response['data'] = json_data.get('error', 'Upload failed')
+      return JsonResponse(response)
     response['status'] = 0
     response.update({
       'path': json_data['local_file_url'],
@@ -759,7 +770,12 @@ def upload_local_file_drag_and_drop(request):
 
 
 def upload_local_file(request):
-  upload_file = request.FILES['file']
+  upload_file = request.FILES.get('file')
+  if upload_file is None:
+    return JsonResponse({'error': 'No file provided'}, status=400)
+  if not upload_file.size:
+    return JsonResponse({'error': 'File is empty'}, status=400)
+
   username = request.user.username
   filename = "%s%s_%s:%s;" % (
     INDEXER_STAGING_PREFIX,

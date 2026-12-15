@@ -27,13 +27,14 @@ import posixpath
 import unicodedata
 from builtins import object
 
-from django.core.files.uploadhandler import FileUploadHandler, SkipFile, StopFutureHandlers, StopUpload, UploadFileException
+from django.core.files.uploadhandler import FileUploadHandler, StopFutureHandlers, StopUpload, UploadFileException
 from django.utils.translation import gettext as _
 
 import hadoop.cluster
 from desktop.lib import fsmanager
 from desktop.lib.exceptions_renderable import PopupException
 from desktop.lib.fsmanager import get_client
+from desktop.lib.upload_lifecycle import MAX_UPLOAD_PARTS, is_safe_upload_id
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR, RESTRICT_FILE_EXTENSIONS
 from filebrowser.utils import calculate_total_size, generate_chunks
 from hadoop.conf import UPLOAD_CHUNK_SIZE
@@ -42,6 +43,21 @@ from hadoop.fs.exceptions import WebHdfsException
 LOG = logging.getLogger()
 
 UPLOAD_SUBDIR = 'hue-uploads'
+
+
+def _is_chunk_request(request):
+  # The qquuid is part of the chunk protocol, but only the chunk endpoint may
+  # activate the chunk handler. A classic upload with a stray qquuid must still
+  # be handled by the storage upload handlers and their extension checks.
+  path = getattr(request, 'path', '') or request.META.get('PATH_INFO', '')
+  return bool(request.GET.get('qquuid')) and '/upload/chunks' in path
+
+
+def _is_hdfs_destination(destination):
+  # HDFSfileUploadHandler must not claim a classic upload for a non-HDFS scheme.
+  if not destination:
+    return True
+  return '://' not in destination or destination.lower().startswith('hdfs://')
 
 
 class LocalFineUploaderChunkedUpload(object):
@@ -236,16 +252,58 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
   """
   def __init__(self, request=None, *args, **kwargs):
     super().__init__(request, *args, **kwargs)
-    # Capture FineUploader parameters from the request
+    # Capture FineUploader parameters from the request. Only chunk endpoint requests
+    # parse the numeric parameters, so an unrelated multipart request with a malformed
+    # qq* parameter cannot fail during handler construction.
     self.qquuid = self.request.GET.get('qquuid', "")
-    self.qqpartindex = int(self.request.GET.get('qqpartindex', 0))
-    self.qqpartbyteoffset = int(self.request.GET.get('qqpartbyteoffset', 0))
-    self.qqtotalfilesize = int(self.request.GET.get('qqtotalfilesize', 0))
-    self.qqtotalparts = int(self.request.GET.get('qqtotalparts', 1))
     self.qqfilename = self.request.GET.get('qqfilename', "")
-    self.qqchunksize = int(self.request.GET.get('qqchunksize', 0))
+    self.qqpartindex = 0
+    self.qqpartbyteoffset = 0
+    self.qqtotalfilesize = 0
+    self.qqtotalparts = 1
+    self.qqchunksize = 0
     self._starttime = time.time()
-    self.chunk_file_path = os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{self.qquuid}_{self.qqpartindex}')
+    self._is_chunk_upload = is_safe_upload_id(self.qquuid) and _is_chunk_request(self.request)
+
+    if self._is_chunk_upload:
+      try:
+        self.qqpartindex = int(self.request.GET.get('qqpartindex', 0))
+        self.qqpartbyteoffset = int(self.request.GET.get('qqpartbyteoffset', 0))
+        self.qqtotalfilesize = int(self.request.GET.get('qqtotalfilesize', 0))
+        self.qqtotalparts = int(self.request.GET.get('qqtotalparts', 1))
+        self.qqchunksize = int(self.request.GET.get('qqchunksize', 0))
+      except (TypeError, ValueError):
+        self._is_chunk_upload = False
+      if (
+        not 1 <= self.qqtotalparts <= MAX_UPLOAD_PARTS
+        or not 0 <= self.qqpartindex < self.qqtotalparts
+        or self.qqpartbyteoffset < 0
+        or self.qqtotalfilesize < 0
+        or self.qqchunksize < 0
+      ):
+        self._is_chunk_upload = False
+
+    self.chunk_file_path = (
+      os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{self.qquuid}_{self.qqpartindex}')
+      if self._is_chunk_upload else None
+    )
+
+  def new_file(self, field_name, file_name, *args, **kwargs):
+    # Keep this handler passive during handler initialization. For a chunk request
+    # receive_data_chunk consumes the body; for a non-chunk request it returns the
+    # data to the next handler.
+    if self._is_chunk_upload:
+      try:
+        descriptor = os.open(
+          self.chunk_file_path,
+          os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0),
+          0o600,
+        )
+        os.close(descriptor)
+      except OSError as error:
+        LOG.error('Cannot prepare chunk file %s: %s', self.chunk_file_path, error)
+        raise StopUpload()
+    return None
 
   def receive_data_chunk(self, raw_data, start):
     """
@@ -254,9 +312,24 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
     - raw_data (bytes): The raw data of the chunk being uploaded.
     - start (int): The starting byte offset of the chunk within the file.
     """
-    with open(self.chunk_file_path, 'ab+') as dest:
-      dest.seek(0)  # This will overwrite the file if it already exists
-      dest.write(raw_data)
+    if not self._is_chunk_upload:
+      return raw_data
+
+    try:
+      descriptor = os.open(
+        self.chunk_file_path,
+        os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0),
+        0o600,
+      )
+      try:
+        os.write(descriptor, raw_data)
+      finally:
+        os.close(descriptor)
+    except OSError as error:
+      LOG.error('Cannot write chunk file %s: %s', self.chunk_file_path, error)
+      raise StopUpload()
+
+    return None
 
   def file_complete(self, file_size):
     """
@@ -264,8 +337,12 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
     Args:
     - file_size (int): The total size of the uploaded file.
     """
+    if not self._is_chunk_upload:
+      return None
+
     elapsed = time.time() - self._starttime
     LOG.debug('Uploaded %s bytes %s to in %s seconds' % (file_size, self.chunk_file_path, elapsed))
+    return None
 
 
 # Deprecated and core logic to be replaced with HDFSNewFileUploadHandler
@@ -288,20 +365,33 @@ class HDFSfileUploadHandler(FileUploadHandler):
     self._file = None
     self._starttime = 0
     self._activated = False
+    self._unsupported_destination = False
     self._destination = request.GET.get('dest', None)  # GET param avoids infinite looping
     self.request = request
+
+  def _prepare_fs(self):
     fs = fsmanager.get_filesystem('default')
     if not fs:
       LOG.warning('No HDFS set for HDFS upload')
     else:
-      fs.setuser(request.user.username)
-      FileUploadHandler.chunk_size = fs.get_upload_chuck_size(self._destination) if self._destination else UPLOAD_CHUNK_SIZE.get()
+      fs.setuser(self.request.user.username)
+      FileUploadHandler.chunk_size = (
+        fs.get_upload_chuck_size(self._destination) if self._destination else UPLOAD_CHUNK_SIZE.get()
+      )
       LOG.debug("Chunk size = %d" % FileUploadHandler.chunk_size)
 
   def new_file(self, field_name, file_name, *args, **kwargs):
+    # Chunked uploads are handled by FineUploaderChunkedUploadHandler.
+    if _is_chunk_request(self.request):
+      return
+
     # Detect "HDFS" in the field name.
     if field_name.upper().startswith('HDFS'):
+      if not _is_hdfs_destination(self._destination):
+        self._unsupported_destination = True
+        return
       LOG.info('Using HDFSfileUploadHandler to handle file upload.')
+      self._prepare_fs()
 
       _, file_type = os.path.splitext(file_name)
       if RESTRICT_FILE_EXTENSIONS.get() and file_type.lower() in [ext.lower() for ext in RESTRICT_FILE_EXTENSIONS.get()]:
@@ -326,10 +416,10 @@ class HDFSfileUploadHandler(FileUploadHandler):
   def receive_data_chunk(self, raw_data, start):
     LOG.debug("HDFSfileUploadHandler receive_data_chunk")
 
+    if self._unsupported_destination:
+      return raw_data
+
     if not self._activated:
-      if self.request.META.get('PATH_INFO').startswith('/filebrowser') and \
-         self.request.META.get('PATH_INFO') != '/filebrowser/upload/archive':
-        raise SkipFile()
       return raw_data
 
     try:

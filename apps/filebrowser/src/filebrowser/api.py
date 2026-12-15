@@ -413,6 +413,11 @@ def upload_chunks(request):
       - `qquuid` (str): The UUID of the file.
   """
   try:
+    chunks = extract_upload_data(request, "GET")
+  except (TypeError, ValueError) as error:
+    return HttpResponse(str(error), status=400)
+
+  try:
     # Process the chunked file uploads using FineUploaderChunkedUploadHandler
     for _ in request.FILES.values():
       pass
@@ -424,15 +429,16 @@ def upload_chunks(request):
   # Check if the file is larger than the single chunk size
   total_parts = int(request.GET.get("qqtotalparts", 0))
   if total_parts > 0:
-    return JsonResponse({'uuid': request.GET.get('qquuid')})
+    return JsonResponse({'uuid': chunks['qquuid']})
 
   # Check if the file is smaller than the chunk size
   elif total_parts == 0:
     try:
-      chunks = extract_upload_data(request, "GET")
       response = perform_upload_task(request, **chunks)
       return JsonResponse(response)
 
+    except ValueError as error:
+      return HttpResponse(str(error), status=400)
     except Exception as e:
       error_message = 'Error occurred during chunk file upload.'
       LOG.error(f'{error_message} {str(e)}')
@@ -452,9 +458,14 @@ def upload_complete(request):
   """
   try:
     chunks = extract_upload_data(request, "POST")
-    response = perform_upload_task(request, **chunks)
+  except (TypeError, ValueError) as error:
+    return HttpResponse(str(error), status=400)
 
+  try:
+    response = perform_upload_task(request, **chunks)
     return JsonResponse(response)
+  except ValueError as error:
+    return HttpResponse(str(error), status=400)
   except Exception as e:
     error_message = 'Error occurred during chunk file upload completion.'
     LOG.error(f'{error_message} {str(e)}')

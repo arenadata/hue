@@ -70,6 +70,7 @@ from desktop.lib.i18n import smart_str
 from desktop.lib.paths import SAFE_CHARACTERS_URI, SAFE_CHARACTERS_URI_COMPONENTS
 from desktop.lib.tasks.compress_files.compress_utils import compress_files_in_hdfs
 from desktop.lib.tasks.extract_archive.extract_utils import extract_archive_in_hdfs
+from desktop.lib.upload_lifecycle import MAX_UPLOAD_PARTS, is_safe_upload_id
 from desktop.lib.view_util import is_ajax
 from desktop.views import serve_403_error
 from filebrowser.conf import (
@@ -147,7 +148,7 @@ UPLOAD_CLASSES = {
 }
 
 if hasattr(ARCHIVE_UPLOAD_TEMPDIR, 'get') and not os.path.exists(ARCHIVE_UPLOAD_TEMPDIR.get()):
-  os.makedirs(ARCHIVE_UPLOAD_TEMPDIR.get())
+  os.makedirs(ARCHIVE_UPLOAD_TEMPDIR.get(), exist_ok=True)
 
 logger = logging.getLogger()
 
@@ -1520,14 +1521,30 @@ def perform_upload_task(request, *args, **kwargs):
 
 def extract_upload_data(request, method):
   data = request.POST if method == "POST" else request.GET
+  qquuid = data.get('qquuid')
+  qqpartindex = int(data.get('qqpartindex', 0))
+  qqpartbyteoffset = int(data.get('qqpartbyteoffset', 0))
+  qqtotalfilesize = int(data.get('qqtotalfilesize', 0))
+  qqtotalparts = int(data.get('qqtotalparts', 1))
+  qqchunksize = int(data.get('qqchunksize', 0))
+
+  if not is_safe_upload_id(qquuid):
+    raise ValueError('Invalid or missing upload id')
+  if not 1 <= qqtotalparts <= MAX_UPLOAD_PARTS:
+    raise ValueError('Invalid number of upload parts')
+  if not 0 <= qqpartindex < qqtotalparts:
+    raise ValueError('Invalid upload part index')
+  if qqpartbyteoffset < 0 or qqtotalfilesize < 0 or qqchunksize < 0:
+    raise ValueError('Invalid upload size')
+
   chunks = {
-    "qquuid": data.get('qquuid'),
-    "qqpartindex": int(data.get('qqpartindex', 0)),
-    "qqpartbyteoffset": int(data.get('qqpartbyteoffset', 0)),
-    "qqtotalfilesize": int(data.get('qqtotalfilesize', 0)),
-    "qqtotalparts": int(data.get('qqtotalparts', 1)),
+    "qquuid": qquuid,
+    "qqpartindex": qqpartindex,
+    "qqpartbyteoffset": qqpartbyteoffset,
+    "qqtotalfilesize": qqtotalfilesize,
+    "qqtotalparts": qqtotalparts,
     "qqfilename": data.get('qqfilename'),
-    "qqchunksize": int(data.get('qqchunksize', 0)),
+    "qqchunksize": qqchunksize,
     "dest": data.get('dest', None),
     "fileFieldLabel": data.get('fileFieldLabel')
   }
@@ -1547,24 +1564,30 @@ def upload_chunks(request):
     - error: A string representing the error message if the upload failed.
   """
   try:
+    chunks = extract_upload_data(request, "GET")
+  except (TypeError, ValueError) as error:
+    return JsonResponse({'success': False, 'error': str(error)}, status=400)
+
+  try:
     for _ in request.FILES.values():  # This processes the upload.
       pass
   except StopUpload:
-    return JsonResponse({'success': False, 'error': 'Error in upload'})
+    return JsonResponse({'success': False, 'error': 'Error in upload'}, status=500)
 
   # case where file is larger than the single chunk size
   if int(request.GET.get("qqtotalparts", 0)) > 0:
-    return JsonResponse({'success': True, 'uuid': request.GET.get('qquuid')})
+    return JsonResponse({'success': True, 'uuid': chunks['qquuid']})
 
   # case where file is smaller than the chunk size
   if int(request.GET.get("qqtotalparts", 0)) == 0:
-    chunks = extract_upload_data(request, "GET")
     try:
       response = perform_upload_task(request, **chunks)
       return JsonResponse(response)
+    except ValueError as error:
+      return JsonResponse({'success': False, 'error': str(error)}, status=400)
     except Exception as e:
-      return JsonResponse({'success': False, 'error': 'Error in upload %s' % str(e)})
-  return JsonResponse({'success': False, 'error': 'Unsupported request method'})
+      return JsonResponse({'success': False, 'error': 'Error in upload %s' % str(e)}, status=500)
+  return JsonResponse({'success': False, 'error': 'Unsupported request method'}, status=400)
 
 
 @require_http_methods(["POST"])
@@ -1576,12 +1599,19 @@ def upload_complete(request):
   Returns:
     JsonResponse: A JSON response containing the result of the upload.
   """
-  chunks = extract_upload_data(request, "POST")
+  try:
+    chunks = extract_upload_data(request, "POST")
+  except (TypeError, ValueError) as error:
+    return JsonResponse({'success': False, 'error': str(error)}, status=400)
+
   try:
     response = perform_upload_task(request, **chunks)
     return JsonResponse(response)
+  except ValueError as error:
+    return JsonResponse({'success': False, 'error': str(error)}, status=400)
   except Exception as e:
-    return JsonResponse({'success': False, 'error': 'Error in upload'})
+    logger.exception('Upload completion failed')
+    return JsonResponse({'success': False, 'error': 'Error in upload %s' % str(e)}, status=500)
 
 
 @require_http_methods(["POST"])

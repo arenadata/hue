@@ -23,6 +23,7 @@ import redis
 
 from desktop.conf import TASK_SERVER_V2
 from desktop.lib.django_util import JsonResponse
+from desktop.lib.upload_lifecycle import MAX_UPLOAD_PARTS, is_safe_upload_id
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
 
 LOG = logging.getLogger()
@@ -31,9 +32,28 @@ LOG = logging.getLogger()
 DEFAULT_WRITE_SIZE = 1024 * 1024 * 128
 
 
+def validate_upload_id(upload_id):
+  if not is_safe_upload_id(upload_id):
+    raise ValueError('Invalid upload id')
+  return upload_id
+
+
+def validate_total_parts(totalparts):
+  if not isinstance(totalparts, int) or isinstance(totalparts, bool) or not 1 <= totalparts <= MAX_UPLOAD_PARTS:
+    raise ValueError('Invalid number of upload parts')
+  return totalparts
+
+
+def get_upload_part_paths(upload_id, totalparts):
+  upload_id = validate_upload_id(upload_id)
+  totalparts = validate_total_parts(totalparts)
+  directory = ARCHIVE_UPLOAD_TEMPDIR.get()
+  return [os.path.join(directory, f'{upload_id}_{index}') for index in range(totalparts)]
+
+
 def calculate_total_size(uuid, totalparts):
   total = 0
-  files = [os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{uuid}_{i}') for i in range(totalparts)]
+  files = get_upload_part_paths(uuid, totalparts)
   for file_path in files:
     try:
       total += os.path.getsize(file_path)
@@ -47,8 +67,12 @@ def calculate_total_size(uuid, totalparts):
 def cleanup_upload_chunks(uuid, totalparts):
   if not uuid or totalparts is None:
     return
-  for index in range(totalparts):
-    file_path = os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{uuid}_{index}')
+  try:
+    files = get_upload_part_paths(uuid, totalparts)
+  except ValueError as error:
+    LOG.warning("Refusing to clean upload chunks for upload id '%s': %s", uuid, error)
+    return
+  for file_path in files:
     try:
       os.remove(file_path)
     except FileNotFoundError:
@@ -60,7 +84,7 @@ def cleanup_upload_chunks(uuid, totalparts):
 def generate_chunks(uuid, totalparts, default_write_size=DEFAULT_WRITE_SIZE):
   fp = io.BytesIO()
   total = 0
-  files = [os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{uuid}_{i}') for i in range(totalparts)]
+  files = get_upload_part_paths(uuid, totalparts)
   try:
     for file_path in files:
       with open(file_path, 'rb') as f:

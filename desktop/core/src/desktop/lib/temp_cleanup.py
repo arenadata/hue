@@ -52,6 +52,7 @@ INDEXER_STAGING_PATTERN = re.compile(
   re.IGNORECASE,
 )
 ARCHIVE_PART_PATTERN = re.compile(r'^(?P<upload_id>[A-Za-z0-9-]+)_(?P<part_index>\d+)$')
+MALFORMED_CHUNK_PATTERN = re.compile(r'^_(?P<part_index>\d+)$')
 
 _service = None
 _service_guard = threading.Lock()
@@ -127,6 +128,8 @@ def _remove_file(path, dry_run):
   try:
     os.unlink(path)
     LOG.info('Removed file %s', path)
+    return True
+  except FileNotFoundError:
     return True
   except OSError as error:
     LOG.warning('Failed to remove file %s: %s', path, error)
@@ -267,6 +270,11 @@ def cleanup_archive_tempdir(directory, ttl_hours=None, dry_run=False, clean_lega
     match = ARCHIVE_PART_PATTERN.match(entry.name)
     if match:
       chunk_groups[match.group('upload_id')].append(entry)
+    elif MALFORMED_CHUNK_PATTERN.match(entry.name):
+      if _is_old(entry.path, cutoff) and _remove_file(entry.path, dry_run):
+        action = 'Would remove' if dry_run else 'Removed'
+        LOG.info('%s malformed chunk file %s (reason=malformed_orphan)', action, entry.path)
+        removed.append(entry.path)
     elif (entry.name.startswith(ARCHIVE_TEMP_PREFIX) and _is_old(entry.path, cutoff)
           and _remove_file(entry.path, dry_run)):
       removed.append(entry.path)
@@ -482,7 +490,7 @@ def _acquire_lock(lock_path):
   if fcntl is None:
     return -1
   try:
-    file_descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    file_descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
   except OSError as error:
     LOG.warning('Cannot open Hue temporary cleanup lock %s: %s', lock_path, error)
     return None
