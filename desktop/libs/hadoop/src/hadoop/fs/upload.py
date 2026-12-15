@@ -38,7 +38,13 @@ from desktop.lib.fsmanager import get_client
 from desktop.lib.temp_paths import ARCHIVE_TEMP_PREFIX
 from desktop.lib.upload_lifecycle import MAX_UPLOAD_PARTS, is_safe_upload_id
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR, RESTRICT_FILE_EXTENSIONS
-from filebrowser.utils import calculate_total_size, generate_chunks, validate_chunk_destination, validate_chunk_filename
+from filebrowser.utils import (
+  calculate_total_size,
+  generate_chunks,
+  get_expected_chunk_part_size,
+  validate_chunk_destination,
+  validate_chunk_filename,
+)
 from hadoop.conf import UPLOAD_CHUNK_SIZE
 from hadoop.fs.exceptions import WebHdfsException
 
@@ -320,7 +326,7 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
       os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{self.qquuid}_{self.qqpartindex}')
       if self._is_chunk_upload else None
     )
-    self._expected_size = self.qqchunksize if self.qqchunksize > 0 else self.qqtotalfilesize
+    self._expected_size = get_expected_chunk_part_size(self.qqchunksize, self.qqtotalfilesize)
 
   def _cleanup_temp(self):
     if self._temp_file is not None:
@@ -386,12 +392,14 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
     if not self._is_chunk_upload:
       return None
 
+    temp_stat = None
     try:
       if self._temp_file is not None:
         self._temp_file.flush()
+        temp_stat = os.fstat(self._temp_file.fileno())
         self._temp_file.close()
         self._temp_file = None
-      actual_size = os.path.getsize(self._temp_path)
+      actual_size = temp_stat.st_size if temp_stat is not None else os.path.getsize(self._temp_path)
       if actual_size != self._expected_size:
         LOG.warning(
           'Discarding chunk %s_%s: expected %s bytes, got %s',
@@ -404,11 +412,15 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
         return None
       os.replace(self._temp_path, self.chunk_file_path)
       self._temp_path = None
+      if temp_stat is None:
+        temp_stat = os.lstat(self.chunk_file_path)
       self.request.META['chunk_upload_part'] = {
         'path': self.chunk_file_path,
         'size': actual_size,
         'upload_id': self.qquuid,
         'part_index': self.qqpartindex,
+        'device': temp_stat.st_dev,
+        'inode': temp_stat.st_ino,
       }
     except OSError as error:
       LOG.error('Cannot finalize chunk %s_%s: %s', self.qquuid, self.qqpartindex, error)

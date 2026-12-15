@@ -26,7 +26,9 @@ from filebrowser.utils import (
   UploadPartError,
   calculate_total_size,
   cleanup_upload_chunks,
+  cleanup_upload_part,
   generate_chunks,
+  get_expected_chunk_part_size,
   get_upload_part_paths,
   get_upload_part_size,
   validate_chunk_destination,
@@ -198,3 +200,137 @@ def test_validate_upload_part_reports_missing_and_wrong_size(archive_dir):
   with pytest.raises(UploadPartError):
     validate_upload_part(upload_id, 1, 0, 5)
   assert validate_upload_part(upload_id, 1, 0, 2) == 2
+
+
+def test_get_expected_chunk_part_size_uses_chunk_size_when_positive():
+  assert get_expected_chunk_part_size(50, 100) == 50
+  assert get_expected_chunk_part_size(0, 100) == 100
+  assert get_expected_chunk_part_size(0, 0) == 0
+
+
+def test_cleanup_upload_part_removes_only_stored_part(archive_dir):
+  upload_id = str(uuid.uuid4())
+  part = archive_dir / f'{upload_id}_0'
+  part.write_bytes(b'part-0')
+  (archive_dir / f'{upload_id}_1').write_bytes(b'part-1')
+  part_stat = os.lstat(part)
+  part_info = {
+    'path': str(part),
+    'size': 6,
+    'device': part_stat.st_dev,
+    'inode': part_stat.st_ino,
+    'upload_id': upload_id,
+    'part_index': 0,
+  }
+
+  cleanup_upload_part(part_info)
+
+  assert not part.exists()
+  assert (archive_dir / f'{upload_id}_1').read_bytes() == b'part-1'
+
+
+def test_cleanup_upload_part_ignores_missing_and_malformed_metadata(archive_dir):
+  upload_id = str(uuid.uuid4())
+  part = archive_dir / f'{upload_id}_0'
+  part.write_bytes(b'part')
+  victim_name = f'cleanup-upload-part-victim-{uuid.uuid4()}'
+  victim = archive_dir.parent / f'{victim_name}_0'
+  victim.write_bytes(b'victim')
+
+  for part_info in (
+    None,
+    {},
+    {'upload_id': '', 'part_index': 0},
+    {'upload_id': f'../{victim_name}', 'part_index': 0},
+    {'upload_id': upload_id, 'part_index': '0'},
+    {'upload_id': upload_id, 'part_index': True},
+    {'upload_id': upload_id, 'part_index': -1},
+    {'upload_id': upload_id, 'part_index': MAX_UPLOAD_PARTS},
+    {'upload_id': upload_id, 'part_index': 0},
+  ):
+    cleanup_upload_part(part_info)
+
+  assert part.read_bytes() == b'part'
+  assert victim.read_bytes() == b'victim'
+
+
+def test_cleanup_upload_part_ignores_supplied_path(archive_dir):
+  upload_id = str(uuid.uuid4())
+  part = archive_dir / f'{upload_id}_0'
+  part.write_bytes(b'part')
+  part_stat = os.lstat(part)
+  victim = archive_dir / 'cleanup-upload-part-victim'
+  victim.write_bytes(b'victim')
+
+  cleanup_upload_part({
+    'upload_id': upload_id,
+    'part_index': 0,
+    'size': 4,
+    'device': part_stat.st_dev,
+    'inode': part_stat.st_ino,
+    'path': str(victim),
+  })
+
+  assert not part.exists()
+  assert victim.read_bytes() == b'victim'
+
+
+def test_cleanup_upload_part_skips_replaced_part(archive_dir):
+  upload_id = str(uuid.uuid4())
+  part = archive_dir / f'{upload_id}_0'
+  part.write_bytes(b'old')
+  old_stat = os.lstat(part)
+  part_info = {
+    'upload_id': upload_id,
+    'part_index': 0,
+    'size': 3,
+    'device': old_stat.st_dev,
+    'inode': old_stat.st_ino,
+  }
+  replacement = archive_dir / 'replacement'
+  replacement.write_bytes(b'new')
+  os.replace(replacement, part)
+
+  cleanup_upload_part(part_info)
+
+  assert part.read_bytes() == b'new'
+
+
+def test_cleanup_upload_part_skips_size_mismatch(archive_dir):
+  upload_id = str(uuid.uuid4())
+  part = archive_dir / f'{upload_id}_0'
+  part.write_bytes(b'hello')
+  part_stat = os.lstat(part)
+
+  cleanup_upload_part({
+    'upload_id': upload_id,
+    'part_index': 0,
+    'size': 4,
+    'device': part_stat.st_dev,
+    'inode': part_stat.st_ino,
+  })
+
+  assert part.read_bytes() == b'hello'
+
+
+def test_cleanup_upload_part_unlinks_symlink_without_touching_target(archive_dir):
+  upload_id = str(uuid.uuid4())
+  target = archive_dir / 'target'
+  target.write_bytes(b'secret')
+  link = archive_dir / f'{upload_id}_0'
+  try:
+    os.symlink(str(target), str(link))
+  except (OSError, NotImplementedError):
+    pytest.skip('symlinks are unavailable on this platform')
+  link_stat = os.lstat(link)
+
+  cleanup_upload_part({
+    'upload_id': upload_id,
+    'part_index': 0,
+    'size': link_stat.st_size,
+    'device': link_stat.st_dev,
+    'inode': link_stat.st_ino,
+  })
+
+  assert target.read_bytes() == b'secret'
+  assert not os.path.lexists(str(link))

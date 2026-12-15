@@ -1018,3 +1018,20 @@ class CacheControlMiddleware(Django4MiddlewareAdapterMixin):
       response['Pragma'] = 'no-cache'
       response['Expires'] = '0'
     return response
+
+
+class ChunkUploadCleanupMiddleware:
+  """Clean up a chunk part stored before view execution (for example during CSRF parsing)."""
+
+  def __init__(self, get_response):
+    self.get_response = get_response
+
+  def __call__(self, request):
+    try:
+      return self.get_response(request)
+    finally:
+      part_info = request.META.get('chunk_upload_part')
+      if part_info is not None and not request.META.get('chunk_upload_part_kept'):
+        from filebrowser.utils import cleanup_upload_part
+
+        cleanup_upload_part(part_info)

@@ -137,6 +137,7 @@ STATIC_ROOT = os.path.join(BASE_DIR, 'build', 'static')
 MIDDLEWARE = [
     # The order matters
     'desktop.middleware.MetricsMiddleware',
+    'desktop.middleware.ChunkUploadCleanupMiddleware',
     'desktop.middleware.EnsureSafeMethodMiddleware',
     'desktop.middleware.AuditLoggingMiddleware',
     'desktop.middleware.MultipleProxyMiddleware',

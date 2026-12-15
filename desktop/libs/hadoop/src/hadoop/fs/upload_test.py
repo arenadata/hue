@@ -15,6 +15,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.files.uploadhandler import MemoryFileUploadHandler, TemporaryFileUploadHandler
@@ -207,7 +209,10 @@ def test_empty_single_part_is_stored(archive_dir):
   part_path = archive_dir / '11111111-2222-3333-4444-555555555555_0'
   assert part_path.exists()
   assert part_path.stat().st_size == 0
+  part_stat = os.lstat(part_path)
   assert request.META['chunk_upload_part']['size'] == 0
+  assert request.META['chunk_upload_part']['device'] == part_stat.st_dev
+  assert request.META['chunk_upload_part']['inode'] == part_stat.st_ino
 
 
 def test_hdfs_handler_skips_extra_chunk_paths(archive_dir, monkeypatch):

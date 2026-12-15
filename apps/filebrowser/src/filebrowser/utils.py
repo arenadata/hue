@@ -122,6 +122,10 @@ def validate_upload_part(upload_id, totalparts, part_index, expected_size=None):
   return size
 
 
+def get_expected_chunk_part_size(qqchunksize, qqtotalfilesize):
+  return qqchunksize if qqchunksize > 0 else qqtotalfilesize
+
+
 def calculate_total_size(uuid, totalparts):
   total = 0
   files = get_upload_part_paths(uuid, totalparts)
@@ -156,6 +160,60 @@ def cleanup_upload_chunks(uuid, totalparts):
       continue
     except OSError as error:
       LOG.warning("Failed to remove temporary upload chunk '%s': %s", file_path, error)
+
+
+def cleanup_upload_part(part_info):
+  if part_info is None:
+    return
+  if not isinstance(part_info, dict):
+    LOG.warning('Refusing to clean malformed stored upload part metadata: %r', part_info)
+    return
+  upload_id = part_info.get('upload_id')
+  part_index = part_info.get('part_index')
+  if (
+    not upload_id
+    or not isinstance(part_index, int)
+    or isinstance(part_index, bool)
+    or not 0 <= part_index < MAX_UPLOAD_PARTS
+  ):
+    LOG.warning('Refusing to clean malformed stored upload part metadata: %r', part_info)
+    return
+  try:
+    part_path = get_upload_part_path(upload_id, part_index)
+  except ValueError as error:
+    LOG.warning("Refusing to clean stored upload part for upload id '%s': %s", upload_id, error)
+    return
+  expected_device = part_info.get('device')
+  expected_inode = part_info.get('inode')
+  expected_size = part_info.get('size')
+  if any(
+    not isinstance(value, int) or isinstance(value, bool)
+    for value in (expected_device, expected_inode, expected_size)
+  ):
+    LOG.warning('Refusing to clean stored upload part without identity metadata: %r', part_info)
+    return
+  try:
+    part_stat = os.lstat(part_path)
+  except FileNotFoundError:
+    return
+  except OSError as error:
+    LOG.warning("Failed to inspect stored upload part '%s': %s", part_path, error)
+    return
+  if expected_device != part_stat.st_dev:
+    LOG.warning("Refusing to clean replaced upload part '%s': device changed", part_path)
+    return
+  if expected_inode != part_stat.st_ino:
+    LOG.warning("Refusing to clean replaced upload part '%s': inode changed", part_path)
+    return
+  if expected_size != part_stat.st_size:
+    LOG.warning("Refusing to clean replaced upload part '%s': size changed", part_path)
+    return
+  try:
+    os.remove(part_path)
+  except FileNotFoundError:
+    return
+  except OSError as error:
+    LOG.warning("Failed to remove stored upload part '%s': %s", part_path, error)
 
 
 def generate_chunks(uuid, totalparts, default_write_size=DEFAULT_WRITE_SIZE):

@@ -58,6 +58,7 @@ from filebrowser.conf import (
   REMOTE_STORAGE_HOME,
 )
 from filebrowser.lib.rwx import expand_mode
+from filebrowser.utils import UploadPartError
 from filebrowser.views import _normalize_path, _read_parquet, snappy_installed, upload_chunks
 from hadoop import pseudo_hdfs4
 from hadoop.conf import UPLOAD_CHUNK_SIZE
@@ -1614,6 +1615,7 @@ class UploadChunksValidationTestCase(TestCase):
       'qqchunksize': '5',
     }
     params.update(overrides)
+    params = {key: value for key, value in params.items() if value is not None}
     return '/filebrowser/upload/chunks/file?' + urllib.parse.urlencode(params)
 
   def test_missing_part_returns_409(self):
@@ -1636,12 +1638,108 @@ class UploadChunksValidationTestCase(TestCase):
     assert self._body(response)['success'] is False
     assert not os.path.exists(os.path.join(self.archive, '123_0'))
 
+  def test_missing_totalparts_with_chunksize_cleans_stored_part(self):
+    url = self._url(qqtotalparts=None, qqchunksize='50', qqtotalfilesize='100')
+    with patch('filebrowser.views.perform_upload_task') as perform_upload_task:
+      response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'x' * 50)})
+
+    assert response.status_code == 409
+    assert self._body(response) == {'success': False, 'error': 'Upload part size mismatch'}
+    perform_upload_task.assert_not_called()
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_validation_failure_after_store_cleans_part(self):
+    with patch('filebrowser.views.validate_upload_part', side_effect=UploadPartError('Upload part size mismatch')):
+      response = self._post(self._url(), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 409
+    assert self._body(response)['success'] is False
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_unexpected_validation_error_after_store_cleans_part(self):
+    with patch('filebrowser.views.validate_upload_part', side_effect=RuntimeError('boom')):
+      with pytest.raises(RuntimeError):
+        self._post(self._url(), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_single_chunk_without_totalparts_reaches_upload_task(self):
+    url = self._url(qqtotalparts=None, qqchunksize=None, qqpartindex=None)
+    with patch('filebrowser.views.perform_upload_task', return_value={'success': True}) as perform_upload_task:
+      response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 200
+    assert self._body(response)['success'] is True
+    perform_upload_task.assert_called_once()
+
+  def test_empty_single_chunk_without_totalparts_reaches_upload_task(self):
+    url = self._url(qqtotalparts=None, qqchunksize='0', qqtotalfilesize='0', qqpartindex=None)
+    with patch('filebrowser.views.perform_upload_task', return_value={'success': True}) as perform_upload_task:
+      response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'')})
+
+    assert response.status_code == 200
+    assert self._body(response)['success'] is True
+    perform_upload_task.assert_called_once()
+
+  def test_single_chunk_upload_task_value_error_cleans_part(self):
+    url = self._url(qqtotalparts=None, qqchunksize=None, qqpartindex=None)
+    with patch('filebrowser.views.perform_upload_task', side_effect=ValueError('bad upload')):
+      response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 400
+    assert self._body(response)['error'] == 'bad upload'
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_single_chunk_upload_task_exception_cleans_part(self):
+    url = self._url(qqtotalparts=None, qqchunksize=None, qqpartindex=None)
+    with patch('filebrowser.views.perform_upload_task', side_effect=RuntimeError('boom')):
+      response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 500
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
   def test_valid_part_returns_200(self):
     response = self._post(self._url(), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
 
     assert response.status_code == 200
     assert self._body(response)['success'] is True
     assert os.path.getsize(os.path.join(self.archive, '123_0')) == 5
+
+  def test_explicit_single_part_with_zero_chunksize_returns_200_and_keeps_part(self):
+    url = self._url(qqtotalparts='1', qqchunksize='0', qqtotalfilesize='5')
+    response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 200
+    assert self._body(response)['success'] is True
+    assert os.path.getsize(os.path.join(self.archive, '123_0')) == 5
+
+  def test_early_error_cleans_prestored_part(self):
+    part_path = os.path.join(self.archive, '123_0')
+    with open(part_path, 'wb') as output:
+      output.write(b'hello')
+    part_stat = os.lstat(part_path)
+    request = RequestFactory().post(self._url(), data='{}', content_type='application/json')
+    request.META['chunk_upload_part'] = {
+      'upload_id': '123',
+      'part_index': 0,
+      'size': 5,
+      'device': part_stat.st_dev,
+      'inode': part_stat.st_ino,
+      'path': part_path,
+    }
+
+    response = upload_chunks(request)
+
+    assert response.status_code == 400
+    assert not os.path.exists(part_path)
+
+  def test_valid_multipart_part_returns_200_and_keeps_part(self):
+    url = self._url(qqtotalparts='3', qqpartindex='1', qqchunksize='5', qqtotalfilesize='15')
+    response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 200
+    assert self._body(response)['success'] is True
+    assert os.path.getsize(os.path.join(self.archive, '123_1')) == 5
 
   def test_invalid_destination_returns_400(self):
     response = self._post(self._url(dest='http://evil.example/path'), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})

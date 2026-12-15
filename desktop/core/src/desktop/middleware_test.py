@@ -24,15 +24,19 @@ from unittest.mock import Mock, patch
 import pytest
 from django.conf import settings
 from django.core import exceptions
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.files.uploadhandler import MemoryFileUploadHandler, TemporaryFileUploadHandler
 from django.http import HttpResponse
 from django.test import RequestFactory, TestCase
-from django.test.client import Client
+from django.test.client import MULTIPART_CONTENT, Client
 
 import desktop.conf
 from desktop.conf import AUDIT_EVENT_LOG_DIR, CUSTOM_CACHE_CONTROL
 from desktop.lib.django_test_util import make_logged_in_client
 from desktop.lib.test_utils import add_permission
-from desktop.middleware import CacheControlMiddleware, MultipleProxyMiddleware
+from desktop.middleware import CacheControlMiddleware, ChunkUploadCleanupMiddleware, MultipleProxyMiddleware
+from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
+from hadoop.fs.upload import FineUploaderChunkedUploadHandler
 
 
 @pytest.mark.django_db
@@ -267,3 +271,78 @@ class TestMultipleProxyMiddleware(TestCase):
     request.META['REMOTE_ADDR'] = '192.0.2.0'
     self.middleware(request)
     assert request.META['HTTP_X_FORWARDED_FOR'] == '192.0.2.0'
+
+
+def _chunk_upload_request():
+  return RequestFactory().post(
+    '/filebrowser/upload/chunks/file?qquuid=123&qqpartindex=0&qqpartbyteoffset=0'
+    '&qqtotalfilesize=5&qqtotalparts=1&qqchunksize=5&qqfilename=test.txt&dest=/tmp',
+    data={'hdfs_file': SimpleUploadedFile('test.txt', b'hello')},
+    content_type=MULTIPART_CONTENT,
+  )
+
+
+def _install_chunk_handlers(request):
+  request.upload_handlers = [
+    FineUploaderChunkedUploadHandler(request),
+    MemoryFileUploadHandler(request),
+    TemporaryFileUploadHandler(request),
+  ]
+
+
+def test_chunk_upload_cleanup_middleware_cleans_unkept_part(tmp_path):
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(tmp_path))
+  try:
+    request = _chunk_upload_request()
+    _install_chunk_handlers(request)
+
+    def get_response(request):
+      for _ in request.FILES.values():
+        pass
+      return HttpResponse(status=403)
+
+    response = ChunkUploadCleanupMiddleware(get_response)(request)
+
+    assert response.status_code == 403
+    assert not (tmp_path / '123_0').exists()
+  finally:
+    reset()
+
+
+def test_chunk_upload_cleanup_middleware_keeps_kept_part(tmp_path):
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(tmp_path))
+  try:
+    request = _chunk_upload_request()
+    _install_chunk_handlers(request)
+
+    def get_response(request):
+      for _ in request.FILES.values():
+        pass
+      request.META['chunk_upload_part_kept'] = True
+      return HttpResponse(status=200)
+
+    response = ChunkUploadCleanupMiddleware(get_response)(request)
+
+    assert response.status_code == 200
+    assert (tmp_path / '123_0').read_bytes() == b'hello'
+  finally:
+    reset()
+
+
+def test_chunk_upload_cleanup_middleware_cleans_on_exception(tmp_path):
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(tmp_path))
+  try:
+    request = _chunk_upload_request()
+    _install_chunk_handlers(request)
+
+    def get_response(request):
+      for _ in request.FILES.values():
+        pass
+      raise RuntimeError('boom')
+
+    with pytest.raises(RuntimeError):
+      ChunkUploadCleanupMiddleware(get_response)(request)
+
+    assert not (tmp_path / '123_0').exists()
+  finally:
+    reset()

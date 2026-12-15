@@ -52,7 +52,13 @@ from filebrowser.conf import (
   SHOW_DOWNLOAD_BUTTON,
 )
 from filebrowser.lib.rwx import compress_mode, filetype, rwx
-from filebrowser.utils import UploadPartError, parse_broker_url, validate_upload_part
+from filebrowser.utils import (
+  UploadPartError,
+  cleanup_upload_part,
+  get_expected_chunk_part_size,
+  parse_broker_url,
+  validate_upload_part,
+)
 from filebrowser.views import (
   DEFAULT_CHUNK_SIZE_BYTES,
   MAX_CHUNK_SIZE_BYTES,
@@ -412,54 +418,67 @@ def upload_chunks(request):
       - `qqtotalparts` (int): The total number of parts in the chunked file.
       - `qquuid` (str): The UUID of the file.
   """
-  if (request.content_type or '').split(';')[0].strip().lower() != 'multipart/form-data':
-    return JsonResponse({'success': False, 'error': 'Chunk upload requires multipart/form-data'}, status=400)
-
+  failed = True
   try:
-    chunks = extract_upload_data(request, "GET")
-  except (TypeError, ValueError) as error:
-    return HttpResponse(str(error), status=400)
+    if (request.content_type or '').split(';')[0].strip().lower() != 'multipart/form-data':
+      return JsonResponse({'success': False, 'error': 'Chunk upload requires multipart/form-data'}, status=400)
 
-  total_parts = int(request.GET.get("qqtotalparts", 0))
-  if total_parts > 0 and chunks['qqchunksize'] <= 0:
-    return JsonResponse({'success': False, 'error': 'Invalid chunk size'}, status=400)
-
-  try:
-    # Process the chunked file uploads using FineUploaderChunkedUploadHandler
-    for _ in request.FILES.values():
-      pass
-  except StopUpload as e:
-    error_message = 'Error occurred during chunk file upload.'
-    LOG.error(f'{error_message} {str(e)}')
-    return JsonResponse({'success': False, 'error': error_message}, status=500)
-
-  if 'chunk_upload_part' not in request.META:
-    return JsonResponse({'success': False, 'error': 'Upload part was not stored'}, status=409)
-
-  expected_size = chunks['qqchunksize'] if total_parts > 0 else chunks['qqtotalfilesize']
-  if (total_parts > 0 and expected_size <= 0) or expected_size < 0:
-    return JsonResponse({'success': False, 'error': 'Invalid upload size'}, status=400)
-  try:
-    validate_upload_part(chunks['qquuid'], chunks['qqtotalparts'], chunks['qqpartindex'], expected_size)
-  except UploadPartError as error:
-    return JsonResponse({'success': False, 'error': str(error)}, status=409)
-
-  # Check if the file is larger than the single chunk size
-  if total_parts > 0:
-    return JsonResponse({'uuid': chunks['qquuid']})
-
-  # Check if the file is smaller than the chunk size
-  elif total_parts == 0:
     try:
-      response = perform_upload_task(request, **chunks)
-      return JsonResponse(response)
-
-    except ValueError as error:
+      chunks = extract_upload_data(request, "GET")
+    except (TypeError, ValueError) as error:
       return HttpResponse(str(error), status=400)
-    except Exception as e:
+
+    total_parts = int(request.GET.get("qqtotalparts", 0))
+    if total_parts > 1 and chunks['qqchunksize'] <= 0:
+      return JsonResponse({'success': False, 'error': 'Invalid chunk size'}, status=400)
+
+    try:
+      # Process the chunked file uploads using FineUploaderChunkedUploadHandler
+      for _ in request.FILES.values():
+        pass
+    except StopUpload as e:
       error_message = 'Error occurred during chunk file upload.'
       LOG.error(f'{error_message} {str(e)}')
-      return HttpResponse(error_message, status=500)
+      return JsonResponse({'success': False, 'error': error_message}, status=500)
+
+    if 'chunk_upload_part' not in request.META:
+      return JsonResponse({'success': False, 'error': 'Upload part was not stored'}, status=409)
+
+    expected_size = get_expected_chunk_part_size(chunks['qqchunksize'], chunks['qqtotalfilesize'])
+    if expected_size < 0:
+      return JsonResponse({'success': False, 'error': 'Invalid upload size'}, status=400)
+    if total_parts == 0 and expected_size != chunks['qqtotalfilesize']:
+      return JsonResponse({'success': False, 'error': 'Upload part size mismatch'}, status=409)
+    try:
+      validate_upload_part(chunks['qquuid'], chunks['qqtotalparts'], chunks['qqpartindex'], expected_size)
+    except UploadPartError as error:
+      return JsonResponse({'success': False, 'error': str(error)}, status=409)
+
+    # Check if the file is larger than the single chunk size
+    if total_parts > 0:
+      response = JsonResponse({'uuid': chunks['qquuid']})
+      failed = False
+      request.META['chunk_upload_part_kept'] = True
+      return response
+
+    # Check if the file is smaller than the chunk size
+    elif total_parts == 0:
+      try:
+        response = perform_upload_task(request, **chunks)
+        result = JsonResponse(response)
+        failed = False
+        request.META['chunk_upload_part_kept'] = True
+        return result
+
+      except ValueError as error:
+        return HttpResponse(str(error), status=400)
+      except Exception as e:
+        error_message = 'Error occurred during chunk file upload.'
+        LOG.error(f'{error_message} {str(e)}')
+        return HttpResponse(error_message, status=500)
+  finally:
+    if failed:
+      cleanup_upload_part(request.META.get('chunk_upload_part'))
 
 
 @api_error_handler
