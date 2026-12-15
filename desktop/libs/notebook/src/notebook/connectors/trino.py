@@ -16,17 +16,16 @@
 # limitations under the License.
 
 import json
+import time
 import logging
 import textwrap
-import time
 from urllib.parse import urlparse
 
 import requests
-from trino.auth import BasicAuthentication
 from django.utils.translation import gettext as _
 from trino.auth import BasicAuthentication, KerberosAuthentication
 from trino.client import ClientSession, TrinoQuery, TrinoRequest
-from trino.exceptions import TrinoConnectionError, HttpError
+from trino.exceptions import HttpError, TrinoConnectionError
 
 from beeswax import conf, data_export
 from desktop.auth.backend import rewrite_user
@@ -56,6 +55,7 @@ def query_error_handler(func):
       message = force_unicode(str(e))
       raise QueryError(message)
   return decorator
+
 
 class PatchedKerberosAuthentication(KerberosAuthentication):
   def __init__(self, *args, verify_ssl=True, **kwargs):
