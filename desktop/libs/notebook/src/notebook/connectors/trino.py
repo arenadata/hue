@@ -31,7 +31,7 @@ from trino.exceptions import TrinoConnectionError, HttpError
 from beeswax import conf, data_export
 from desktop.auth.backend import rewrite_user
 from desktop.conf import AUTH_PASSWORD as DEFAULT_AUTH_PASSWORD, AUTH_USERNAME as DEFAULT_AUTH_USERNAME
-from desktop.lib import export_csvxls
+from desktop.lib import export_csvxls, security_util
 from desktop.lib.conf import coerce_password_from_script
 from desktop.lib.i18n import force_unicode
 from desktop.lib.rest.http_client import RestException
@@ -86,7 +86,10 @@ class TrinoApi(Api):
         force_preemptive=self.options.get('kerberos_force_preemptive', False),
         hostname_override=self.options.get('kerberos_hostname_override'),
         sanitize_mutual_error_response=self.options.get('kerberos_sanitize_error', True),
-        principal=self.options.get('kerberos_principal'),
+        principal=security_util.get_kerberos_principal(
+          self.options.get('kerberos_principal'),
+          security_util.get_localhost_name()
+        ),
         delegate=self.options.get('kerberos_delegate', False),
         ca_bundle=self.options.get('kerberos_ca_bundle'),
         verify_ssl=self.options.get('ssl_cert_ca_verify', True)
