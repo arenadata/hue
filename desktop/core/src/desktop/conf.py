@@ -2301,6 +2301,16 @@ TEMP_CLEANUP = ConfigSection(
       type=coerce_bool,
       help=_('Remove stale archive upload and extraction leftovers from filebrowser.archive_upload_tempdir.')
     ),
+    CLEAN_MALFORMED_CHUNK_FILES=Config(
+      key='clean_malformed_chunk_files',
+      default=False,
+      type=coerce_bool,
+      help=_(
+        'Remove malformed chunk files (_<digits>) from filebrowser.archive_upload_tempdir in all cleanup modes '
+        '(one-shot, --loop and in-process). Enable only when archive_upload_tempdir is exclusive to Hue; otherwise '
+        'foreign _<digits> files may be deleted.'
+      )
+    ),
     CLEAN_LEGACY_MAKO_DIRS=Config(
       key='clean_legacy_mako_dirs',
       default=False,

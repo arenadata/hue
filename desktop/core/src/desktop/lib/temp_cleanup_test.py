@@ -515,6 +515,7 @@ def test_run_cleanup_includes_new_categories(monkeypatch, tmp_path):
     clean_legacy=False,
     clean_legacy_indexer_config=True,
     clean_legacy_archive=True,
+    clean_malformed_chunk_files=True,
   )
 
   assert set(result) == {
@@ -528,6 +529,260 @@ def test_run_cleanup_includes_new_categories(monkeypatch, tmp_path):
   }
   assert set(calls) == set(result)
   assert archive_calls[0]['clean_legacy'] is True
+  assert archive_calls[0]['clean_malformed_chunks'] is True
+
+
+def test_clean_malformed_chunk_files_default_disabled():
+  reset = TEMP_CLEANUP.CLEAN_MALFORMED_CHUNK_FILES.set_for_testing(present=False)
+  try:
+    assert TEMP_CLEANUP.CLEAN_MALFORMED_CHUNK_FILES.get() is False
+  finally:
+    reset()
+
+
+def _patch_non_archive_cleanups(monkeypatch):
+  for name in (
+    'cleanup_mako_dirs',
+    'cleanup_vault_dirs',
+    'cleanup_django_uploads',
+    'cleanup_indexer_staging',
+    'cleanup_indexer_config_dirs',
+    'cleanup_legacy_indexer_config_dirs',
+  ):
+    monkeypatch.setattr(temp_cleanup, name, lambda **kwargs: [])
+
+
+def test_run_cleanup_defaults_malformed_chunk_cleanup_to_disabled(monkeypatch):
+  archive_calls = []
+  _patch_non_archive_cleanups(monkeypatch)
+  monkeypatch.setattr(temp_cleanup, 'cleanup_archive_tempdir', lambda *args, **kwargs: archive_calls.append(kwargs) or [])
+
+  reset = TEMP_CLEANUP.CLEAN_MALFORMED_CHUNK_FILES.set_for_testing(False)
+  try:
+    temp_cleanup.run_cleanup(ttl_hours=1, dry_run=False)
+  finally:
+    reset()
+
+  assert archive_calls[0]['clean_malformed_chunks'] is False
+
+
+def test_run_cleanup_uses_config_for_malformed_chunk_cleanup(monkeypatch):
+  archive_calls = []
+  _patch_non_archive_cleanups(monkeypatch)
+  monkeypatch.setattr(temp_cleanup, 'cleanup_archive_tempdir', lambda *args, **kwargs: archive_calls.append(kwargs) or [])
+
+  reset = TEMP_CLEANUP.CLEAN_MALFORMED_CHUNK_FILES.set_for_testing(True)
+  try:
+    temp_cleanup.run_cleanup(ttl_hours=1, dry_run=False)
+  finally:
+    reset()
+
+  assert archive_calls[0]['clean_malformed_chunks'] is True
+
+
+def test_run_cleanup_explicit_false_overrides_malformed_chunk_config(monkeypatch):
+  archive_calls = []
+  _patch_non_archive_cleanups(monkeypatch)
+  monkeypatch.setattr(temp_cleanup, 'cleanup_archive_tempdir', lambda *args, **kwargs: archive_calls.append(kwargs) or [])
+
+  reset = TEMP_CLEANUP.CLEAN_MALFORMED_CHUNK_FILES.set_for_testing(True)
+  try:
+    temp_cleanup.run_cleanup(ttl_hours=1, dry_run=False, clean_malformed_chunk_files=False)
+  finally:
+    reset()
+
+  assert archive_calls[0]['clean_malformed_chunks'] is False
+
+
+def test_run_cleanup_locked_forwards_malformed_chunk_flag(monkeypatch):
+  calls = []
+  monkeypatch.setattr(temp_cleanup, '_acquire_lock', lambda path: 1)
+  monkeypatch.setattr(temp_cleanup, '_release_lock', lambda file_descriptor: None)
+  monkeypatch.setattr(temp_cleanup, 'run_cleanup', lambda **kwargs: calls.append(kwargs) or {})
+
+  assert temp_cleanup.run_cleanup_locked(clean_malformed_chunk_files=True) == {}
+  assert calls[0]['clean_malformed_chunk_files'] is True
+
+
+def test_run_cleanup_loop_forwards_malformed_chunk_flag(monkeypatch):
+  calls = []
+  first_run = threading.Event()
+
+  def fake_cleanup_locked(**kwargs):
+    calls.append(kwargs)
+    first_run.set()
+    return {}
+
+  monkeypatch.setattr(temp_cleanup, 'run_cleanup_locked', fake_cleanup_locked)
+  stop_event = threading.Event()
+  thread = threading.Thread(
+    target=temp_cleanup.run_cleanup_loop,
+    kwargs={
+      'interval_seconds': 0.01,
+      'stop_event': stop_event,
+      'clean_malformed_chunk_files': True,
+    },
+    daemon=True,
+  )
+  thread.start()
+  assert first_run.wait(1)
+  stop_event.set()
+  thread.join(1)
+
+  assert len(calls) >= 1
+  assert calls[0]['clean_malformed_chunk_files'] is True
+  assert not thread.is_alive()
+
+
+def test_temp_cleanup_service_forwards_malformed_chunk_flag(monkeypatch, tmp_path):
+  calls = []
+  monkeypatch.setattr(temp_cleanup, 'run_cleanup_locked', lambda **kwargs: calls.append(kwargs))
+  service = temp_cleanup.TempCleanupService(
+    interval_seconds=60,
+    ttl_hours=1,
+    dry_run=False,
+    clean_legacy=False,
+    clean_malformed_chunk_files=True,
+    lock_path=str(tmp_path / 'cleanup.lock'),
+  )
+
+  service._run_once()
+
+  assert calls[0]['clean_malformed_chunk_files'] is True
+
+
+def test_temp_cleanup_service_default_resolves_malformed_chunk_config(monkeypatch, tmp_path):
+  calls = []
+  monkeypatch.setattr(temp_cleanup, 'run_cleanup_locked', lambda **kwargs: calls.append(kwargs))
+  service = temp_cleanup.TempCleanupService(
+    interval_seconds=60,
+    ttl_hours=1,
+    dry_run=False,
+    clean_legacy=False,
+    lock_path=str(tmp_path / 'cleanup.lock'),
+  )
+
+  service._run_once()
+
+  assert calls[0]['clean_malformed_chunk_files'] is None
+
+
+def test_start_temp_cleanup_service_passes_malformed_chunk_flag(monkeypatch):
+  captured = {}
+
+  class FakeService:
+    def __init__(self, **kwargs):
+      captured.update(kwargs)
+
+    def start(self):
+      pass
+
+    def is_alive(self):
+      return False
+
+  monkeypatch.setattr(temp_cleanup, 'TempCleanupService', FakeService)
+  monkeypatch.setattr(temp_cleanup, '_service', None)
+  resets = [
+    TEMP_CLEANUP.ENABLED.set_for_testing(True),
+    TEMP_CLEANUP.IN_PROCESS.set_for_testing(True),
+    TEMP_CLEANUP.CLEAN_MALFORMED_CHUNK_FILES.set_for_testing(True),
+  ]
+  try:
+    temp_cleanup.start_temp_cleanup_service()
+  finally:
+    for reset in reversed(resets):
+      reset()
+
+  assert captured['clean_malformed_chunk_files'] is True
+
+
+def _fake_cleanup_result():
+  return {
+    'mako': [],
+    'vault': [],
+    'archive': [],
+    'django_uploads': [],
+    'indexer_staging': [],
+    'indexer_config': [],
+    'legacy_indexer_config': [],
+  }
+
+
+def test_temp_cleanup_command_malformed_chunks_flag(monkeypatch):
+  calls = []
+  monkeypatch.setattr(
+    'desktop.management.commands.temp_cleanup.run_cleanup_locked',
+    lambda **kwargs: calls.append(kwargs) or _fake_cleanup_result(),
+  )
+  enabled = TEMP_CLEANUP.ENABLED.set_for_testing(True)
+  configured = TEMP_CLEANUP.CLEAN_MALFORMED_CHUNK_FILES.set_for_testing(False)
+  output = StringIO()
+  try:
+    call_command('temp_cleanup', '--malformed-chunks', stdout=output)
+  finally:
+    configured()
+    enabled()
+
+  assert calls[0]['clean_malformed_chunk_files'] is True
+  assert 'malformed_chunks=True' in output.getvalue()
+
+
+def test_temp_cleanup_command_malformed_chunks_default_false(monkeypatch):
+  calls = []
+  monkeypatch.setattr(
+    'desktop.management.commands.temp_cleanup.run_cleanup_locked',
+    lambda **kwargs: calls.append(kwargs) or _fake_cleanup_result(),
+  )
+  enabled = TEMP_CLEANUP.ENABLED.set_for_testing(True)
+  configured = TEMP_CLEANUP.CLEAN_MALFORMED_CHUNK_FILES.set_for_testing(False)
+  output = StringIO()
+  try:
+    call_command('temp_cleanup', stdout=output)
+  finally:
+    configured()
+    enabled()
+
+  assert calls[0]['clean_malformed_chunk_files'] is False
+  assert 'malformed_chunks=False' in output.getvalue()
+
+
+def test_temp_cleanup_command_uses_config_for_malformed_chunks(monkeypatch):
+  calls = []
+  monkeypatch.setattr(
+    'desktop.management.commands.temp_cleanup.run_cleanup_locked',
+    lambda **kwargs: calls.append(kwargs) or _fake_cleanup_result(),
+  )
+  enabled = TEMP_CLEANUP.ENABLED.set_for_testing(True)
+  configured = TEMP_CLEANUP.CLEAN_MALFORMED_CHUNK_FILES.set_for_testing(True)
+  output = StringIO()
+  try:
+    call_command('temp_cleanup', stdout=output)
+  finally:
+    configured()
+    enabled()
+
+  assert calls[0]['clean_malformed_chunk_files'] is True
+  assert 'malformed_chunks=True' in output.getvalue()
+
+
+def test_temp_cleanup_command_malformed_chunks_loop_flag(monkeypatch):
+  calls = []
+  monkeypatch.setattr(
+    'desktop.management.commands.temp_cleanup.run_cleanup_loop',
+    lambda **kwargs: calls.append(kwargs),
+  )
+  enabled = TEMP_CLEANUP.ENABLED.set_for_testing(True)
+  configured = TEMP_CLEANUP.CLEAN_MALFORMED_CHUNK_FILES.set_for_testing(False)
+  output = StringIO()
+  try:
+    call_command('temp_cleanup', '--loop', '--malformed-chunks', stdout=output)
+    call_command('temp_cleanup', '--loop', stdout=output)
+  finally:
+    configured()
+    enabled()
+
+  assert calls[0]['clean_malformed_chunk_files'] is True
+  assert calls[1]['clean_malformed_chunk_files'] is False
 
 
 def test_run_cleanup_skips_archive_category_when_disabled(monkeypatch):
@@ -593,14 +848,27 @@ def test_zombie_process_is_not_alive():
     child.wait()
 
 
-def test_cleanup_archive_tempdir_removes_old_zero_part(tmp_path):
-  archive = tmp_path / 'hue_uploads'
-  archive.mkdir()
-  zero_part = archive / '_0'
+def test_cleanup_archive_tempdir_keeps_old_zero_part_in_shared_dir_by_default(tmp_path):
+  shared = tmp_path / 'shared'
+  shared.mkdir()
+  zero_part = shared / '_0'
+  zero_part.write_text('foreign body\n')
+  _touch_old(zero_part)
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(shared), ttl_hours=1)
+
+  assert str(zero_part) not in removed
+  assert zero_part.exists()
+
+
+def test_cleanup_archive_tempdir_removes_old_zero_part_with_opt_in(tmp_path):
+  shared = tmp_path / 'shared'
+  shared.mkdir()
+  zero_part = shared / '_0'
   zero_part.write_text('old body\n')
   _touch_old(zero_part)
 
-  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1)
+  removed = temp_cleanup.cleanup_archive_tempdir(str(shared), ttl_hours=1, clean_malformed_chunks=True)
 
   assert str(zero_part) in removed
   assert not zero_part.exists()
@@ -612,7 +880,7 @@ def test_cleanup_archive_tempdir_keeps_fresh_zero_part(tmp_path):
   zero_part = archive / '_0'
   zero_part.write_text('fresh body\n')
 
-  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1)
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1, clean_malformed_chunks=True)
 
   assert str(zero_part) not in removed
   assert zero_part.exists()
@@ -635,7 +903,7 @@ def test_cleanup_archive_tempdir_unlinks_zero_part_symlink(tmp_path):
   except (NotImplementedError, OSError):
     pytest.skip('setting symlink mtime is unavailable on this platform')
 
-  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1)
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1, clean_malformed_chunks=True)
 
   assert str(zero_part) in removed
   assert not os.path.lexists(str(zero_part))
@@ -648,13 +916,39 @@ def test_cleanup_archive_tempdir_refuses_zero_part_in_system_tempdir(tmp_path, m
   _touch_old(zero_part)
   monkeypatch.setattr(temp_cleanup.tempfile, 'gettempdir', lambda: str(tmp_path))
 
-  removed = temp_cleanup.cleanup_archive_tempdir(str(tmp_path), ttl_hours=1)
+  removed = temp_cleanup.cleanup_archive_tempdir(str(tmp_path), ttl_hours=1, clean_malformed_chunks=True)
 
   assert removed == []
   assert zero_part.exists()
 
 
-def test_cleanup_archive_tempdir_dry_run_reports_zero_part(tmp_path):
+def test_cleanup_archive_tempdir_refuses_root_with_malformed_flag(monkeypatch):
+  scanned = []
+  monkeypatch.setattr(temp_cleanup.os, 'scandir', lambda path: scanned.append(path))
+
+  removed = temp_cleanup.cleanup_archive_tempdir(os.path.sep, ttl_hours=1, clean_malformed_chunks=True)
+
+  assert removed == []
+  assert scanned == []
+
+
+def test_cleanup_archive_tempdir_dry_run_reports_zero_part(tmp_path, caplog):
+  caplog.set_level('INFO')
+  archive = tmp_path / 'hue_uploads'
+  archive.mkdir()
+  zero_part = archive / '_0'
+  zero_part.write_text('old body\n')
+  _touch_old(zero_part)
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1, dry_run=True, clean_malformed_chunks=True)
+
+  assert str(zero_part) in removed
+  assert zero_part.exists()
+  assert 'malformed_orphan' in caplog.text
+
+
+def test_cleanup_archive_tempdir_dry_run_does_not_report_zero_part_by_default(tmp_path, caplog):
+  caplog.set_level('INFO')
   archive = tmp_path / 'hue_uploads'
   archive.mkdir()
   zero_part = archive / '_0'
@@ -663,5 +957,6 @@ def test_cleanup_archive_tempdir_dry_run_reports_zero_part(tmp_path):
 
   removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1, dry_run=True)
 
-  assert str(zero_part) in removed
+  assert str(zero_part) not in removed
   assert zero_part.exists()
+  assert 'malformed_orphan' not in caplog.text

@@ -236,7 +236,7 @@ def _is_system_tempdir(directory):
     return True
 
 
-def cleanup_archive_tempdir(directory, ttl_hours=None, dry_run=False, clean_legacy=False):
+def cleanup_archive_tempdir(directory, ttl_hours=None, dry_run=False, clean_legacy=False, clean_malformed_chunks=False):
   ttl_hours = TEMP_CLEANUP.TTL_HOURS.get() if ttl_hours is None else ttl_hours
   cutoff = _cutoff(ttl_hours)
   removed = []
@@ -270,7 +270,7 @@ def cleanup_archive_tempdir(directory, ttl_hours=None, dry_run=False, clean_lega
     match = ARCHIVE_PART_PATTERN.match(entry.name)
     if match:
       chunk_groups[match.group('upload_id')].append(entry)
-    elif MALFORMED_CHUNK_PATTERN.match(entry.name):
+    elif clean_malformed_chunks and MALFORMED_CHUNK_PATTERN.match(entry.name):
       if _is_old(entry.path, cutoff) and _remove_file(entry.path, dry_run):
         action = 'Would remove' if dry_run else 'Removed'
         LOG.info('%s malformed chunk file %s (reason=malformed_orphan)', action, entry.path)
@@ -413,6 +413,7 @@ def run_cleanup(
   clean_legacy_vault=None,
   clean_legacy_indexer_config=None,
   clean_legacy_archive=None,
+  clean_malformed_chunk_files=None,
 ):
   ttl_hours = TEMP_CLEANUP.TTL_HOURS.get() if ttl_hours is None else ttl_hours
   dry_run = TEMP_CLEANUP.DRY_RUN.get() if dry_run is None else dry_run
@@ -427,6 +428,10 @@ def run_cleanup(
   )
   clean_legacy_archive = (
     TEMP_CLEANUP.CLEAN_LEGACY_ARCHIVE_DIRS.get() if clean_legacy_archive is None else clean_legacy_archive
+  )
+  clean_malformed_chunk_files = (
+    TEMP_CLEANUP.CLEAN_MALFORMED_CHUNK_FILES.get()
+    if clean_malformed_chunk_files is None else clean_malformed_chunk_files
   )
 
   result = {
@@ -448,6 +453,7 @@ def run_cleanup(
         ttl_hours=ttl_hours,
         dry_run=dry_run,
         clean_legacy=clean_legacy_archive,
+        clean_malformed_chunks=clean_malformed_chunk_files,
       )
       if TEMP_CLEANUP.CLEAN_ARCHIVE_TEMPDIR.get() else []
     ),
@@ -524,6 +530,7 @@ def run_cleanup_locked(
   clean_legacy_indexer_config=None,
   clean_legacy_archive=None,
   lock_path=None,
+  clean_malformed_chunk_files=None,
 ):
   file_descriptor = _acquire_lock(_lock_path(lock_path))
   if file_descriptor is None:
@@ -538,6 +545,7 @@ def run_cleanup_locked(
       clean_legacy_vault=clean_legacy_vault,
       clean_legacy_indexer_config=clean_legacy_indexer_config,
       clean_legacy_archive=clean_legacy_archive,
+      clean_malformed_chunk_files=clean_malformed_chunk_files,
     )
   finally:
     _release_lock(file_descriptor)
@@ -554,6 +562,7 @@ def run_cleanup_loop(
   clean_legacy_archive=None,
   lock_path=None,
   stop_event=None,
+  clean_malformed_chunk_files=None,
 ):
   stop_event = stop_event or threading.Event()
   LOG.info('Hue temporary cleanup worker started (interval=%ss)', interval_seconds)
@@ -568,6 +577,7 @@ def run_cleanup_loop(
         clean_legacy_vault=clean_legacy_vault,
         clean_legacy_indexer_config=clean_legacy_indexer_config,
         clean_legacy_archive=clean_legacy_archive,
+        clean_malformed_chunk_files=clean_malformed_chunk_files,
         lock_path=lock_path,
       )
     except Exception as error:
@@ -587,12 +597,14 @@ class TempCleanupService(object):
     clean_legacy,
     clean_legacy_archive=False,
     lock_path=None,
+    clean_malformed_chunk_files=None,
   ):
     self.interval_seconds = interval_seconds
     self.ttl_hours = ttl_hours
     self.dry_run = dry_run
     self.clean_legacy = clean_legacy
     self.clean_legacy_archive = clean_legacy_archive
+    self.clean_malformed_chunk_files = clean_malformed_chunk_files
     self.lock_path = lock_path or os.path.join(tempfile.gettempdir(), LOCK_FILE_NAME)
     self._stop_event = threading.Event()
     self._thread = None
@@ -628,6 +640,7 @@ class TempCleanupService(object):
         dry_run=self.dry_run,
         clean_legacy=self.clean_legacy,
         clean_legacy_archive=self.clean_legacy_archive,
+        clean_malformed_chunk_files=self.clean_malformed_chunk_files,
         lock_path=self.lock_path,
       )
     except Exception as error:
@@ -656,6 +669,7 @@ def start_temp_cleanup_service():
       dry_run=TEMP_CLEANUP.DRY_RUN.get(),
       clean_legacy=TEMP_CLEANUP.CLEAN_LEGACY_MAKO_DIRS.get(),
       clean_legacy_archive=TEMP_CLEANUP.CLEAN_LEGACY_ARCHIVE_DIRS.get(),
+      clean_malformed_chunk_files=TEMP_CLEANUP.CLEAN_MALFORMED_CHUNK_FILES.get(),
     )
     _service.start()
     return _service
