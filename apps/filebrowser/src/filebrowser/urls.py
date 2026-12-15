@@ -38,8 +38,9 @@ urlpatterns = [
   # POST operations
   re_path(r'^save$', filebrowser_views.save_file, name="filebrowser_views_save_file"),
   re_path(r'^upload/file$', filebrowser_views.upload_file, name='upload_file'),
-  re_path(r'^upload/chunks', filebrowser_views.upload_chunks, name='upload_chunks'),
-  re_path(r'^upload/complete', filebrowser_views.upload_complete, name='upload_complete'),
+  re_path(r'^upload/chunks/file/?$', filebrowser_views.upload_chunks, name='upload_chunks'),
+  re_path(r'^upload/chunks/?$', filebrowser_views.upload_chunks, name='upload_chunks_legacy'),
+  re_path(r'^upload/complete/?$', filebrowser_views.upload_complete, name='upload_complete'),
   re_path(r'^upload/taskserver/get_available_space_for_file_uploads',
           filebrowser_utils.get_available_space_for_file_uploads, name='get_available_space_for_file_uploads'),
   re_path(r'^upload/taskserver/reserve_space_for_file_uploads',

@@ -21,11 +21,12 @@ import json
 from unittest.mock import Mock, patch
 from urllib.parse import unquote as urllib_unquote
 
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.files.uploadhandler import InMemoryUploadedFile
 from django.utils.datastructures import MultiValueDict
 
 from desktop.settings import BASE_DIR
-from indexer.api3 import guess_field_types, guess_format, upload_local_file
+from indexer.api3 import guess_field_types, guess_format, upload_local_file, upload_local_file_drag_and_drop
 
 
 def test_xlsx_local_file_upload():
@@ -121,3 +122,65 @@ def test_guess_format_excel_remote_file():
       response = json.loads(response.content)
 
       assert response['type'] == "excel"
+
+
+def test_upload_local_file_rejects_missing_file():
+  request = Mock()
+  request.user = Mock(username='test')
+  request.FILES = MultiValueDict()
+
+  response = upload_local_file(request)
+
+  assert response.status_code == 400
+  assert json.loads(response.content)['error']
+
+
+def test_upload_local_file_rejects_empty_file():
+  request = Mock()
+  request.user = Mock(username='test')
+  request.FILES = MultiValueDict({'file': [SimpleUploadedFile('empty.csv', b'', content_type='text/csv')]})
+
+  response = upload_local_file(request)
+
+  assert response.status_code == 400
+  assert json.loads(response.content)['error']
+
+
+def test_upload_local_file_drag_and_drop_rejects_missing_file():
+  request = Mock()
+  request.user = Mock(username='test')
+  request.POST = {}
+  request.FILES = MultiValueDict()
+
+  response = upload_local_file_drag_and_drop(request)
+
+  assert response.status_code == 400
+  assert json.loads(response.content)['data'] == 'No file provided'
+
+
+def test_upload_local_file_drag_and_drop_rejects_empty_file():
+  request = Mock()
+  request.user = Mock(username='test')
+  request.POST = {}
+  request.FILES = MultiValueDict({'file': [SimpleUploadedFile('empty.csv', b'', content_type='text/csv')]})
+
+  response = upload_local_file_drag_and_drop(request)
+
+  assert response.status_code == 400
+  assert json.loads(response.content)['data'] == 'File is empty'
+
+
+def test_upload_local_file_keeps_non_empty_staging():
+  request = Mock()
+  request.user = Mock(username='test')
+  payload = b'id,name\n1,alpha\n'
+  request.FILES = MultiValueDict({'file': [SimpleUploadedFile('data.csv', payload, content_type='text/csv')]})
+
+  response = upload_local_file(request)
+
+  assert response.status_code == 200
+  path = json.loads(response.content)['local_file_url']
+  try:
+    assert os.path.getsize(path) == len(payload)
+  finally:
+    os.remove(path)

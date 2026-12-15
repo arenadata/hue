@@ -137,6 +137,7 @@ STATIC_ROOT = os.path.join(BASE_DIR, 'build', 'static')
 MIDDLEWARE = [
     # The order matters
     'desktop.middleware.MetricsMiddleware',
+    'desktop.middleware.ChunkUploadCleanupMiddleware',
     'desktop.middleware.EnsureSafeMethodMiddleware',
     'desktop.middleware.AuditLoggingMiddleware',
     'desktop.middleware.MultipleProxyMiddleware',
@@ -671,6 +672,9 @@ file_upload_handlers = []
 if is_chunked_fileuploader_enabled():
   file_upload_handlers = [
     'hadoop.fs.upload.FineUploaderChunkedUploadHandler',
+    # Keeps the classic /filebrowser/upload/file endpoint working. The chunk handler
+    # consumes chunk bodies, and the HDFS handler skips requests with qquuid.
+    'hadoop.fs.upload.HDFSfileUploadHandler',
     'django.core.files.uploadhandler.MemoryFileUploadHandler',
     'django.core.files.uploadhandler.TemporaryFileUploadHandler',
   ]

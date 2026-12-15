@@ -15,6 +15,7 @@
 # limitations under the License.
 import io
 import os
+import stat
 import logging
 from datetime import datetime
 from urllib.parse import urlparse
@@ -23,6 +24,7 @@ import redis
 
 from desktop.conf import TASK_SERVER_V2
 from desktop.lib.django_util import JsonResponse
+from desktop.lib.upload_lifecycle import is_safe_upload_id
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
 
 LOG = logging.getLogger()
@@ -30,25 +32,128 @@ LOG = logging.getLogger()
 
 DEFAULT_WRITE_SIZE = 1024 * 1024 * 128
 
+CHUNK_DESTINATION_SCHEMES = ('hdfs', 's3a', 'abfs', 'ofs', 'local')
+
+
+class UploadPartError(Exception):
+  pass
+
+
+def validate_chunk_destination(destination):
+  if not destination or not isinstance(destination, str):
+    raise ValueError('Invalid upload destination')
+
+  destination = destination.strip()
+  if not destination:
+    raise ValueError('Invalid upload destination')
+  if '\x00' in destination or '\\' in destination:
+    raise ValueError('Invalid upload destination')
+  if destination.startswith('/'):
+    return destination
+
+  scheme = destination.split(':', 1)[0].lower() if ':' in destination else None
+  if scheme not in CHUNK_DESTINATION_SCHEMES:
+    raise ValueError('Unsupported upload destination scheme')
+
+  remainder = destination[len(scheme) + 1:]
+  if not remainder.startswith('/'):
+    raise ValueError('Invalid upload destination')
+  return destination
+
+
+def validate_chunk_filename(filename):
+  if not filename or not isinstance(filename, str):
+    raise ValueError('Invalid upload filename')
+  if len(filename.encode('utf-8')) > 255:
+    raise ValueError('Upload filename is too long')
+  if filename in ('.', '..') or '/' in filename or '\\' in filename:
+    raise ValueError('Invalid upload filename')
+  if any(ord(character) < 32 or ord(character) == 127 for character in filename):
+    raise ValueError('Invalid upload filename')
+  return filename
+
+
+def validate_upload_id(upload_id):
+  if not is_safe_upload_id(upload_id):
+    raise ValueError('Invalid upload id')
+  return upload_id
+
+
+def validate_total_parts(totalparts):
+  if not isinstance(totalparts, int) or isinstance(totalparts, bool) or totalparts < 1:
+    raise ValueError('Invalid number of upload parts')
+  return totalparts
+
+
+def get_upload_part_paths(upload_id, totalparts):
+  upload_id = validate_upload_id(upload_id)
+  totalparts = validate_total_parts(totalparts)
+  directory = ARCHIVE_UPLOAD_TEMPDIR.get()
+  return [os.path.join(directory, f'{upload_id}_{index}') for index in range(totalparts)]
+
+
+def get_upload_part_path(upload_id, part_index):
+  upload_id = validate_upload_id(upload_id)
+  if not isinstance(part_index, int) or isinstance(part_index, bool) or part_index < 0:
+    raise ValueError('Invalid upload part index')
+  return os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{upload_id}_{part_index}')
+
+
+def get_upload_part_size(upload_id, totalparts, part_index):
+  validate_total_parts(totalparts)
+  if not isinstance(part_index, int) or isinstance(part_index, bool) or not 0 <= part_index < totalparts:
+    raise ValueError('Invalid upload part index')
+  part_path = get_upload_part_path(upload_id, part_index)
+  try:
+    part_stat = os.lstat(part_path)
+  except FileNotFoundError:
+    return None
+  if not stat.S_ISREG(part_stat.st_mode):
+    return None
+  return part_stat.st_size
+
+
+def validate_upload_part(upload_id, totalparts, part_index, expected_size=None):
+  size = get_upload_part_size(upload_id, totalparts, part_index)
+  if size is None:
+    raise UploadPartError('Upload part was not stored')
+  if expected_size is not None and size != expected_size:
+    raise UploadPartError('Upload part size mismatch')
+  return size
+
+
+def get_expected_chunk_part_size(qqchunksize, qqtotalfilesize):
+  return qqchunksize if qqchunksize > 0 else qqtotalfilesize
+
 
 def calculate_total_size(uuid, totalparts):
   total = 0
-  files = [os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{uuid}_{i}') for i in range(totalparts)]
+  files = get_upload_part_paths(uuid, totalparts)
   for file_path in files:
     try:
-      total += os.path.getsize(file_path)
+      part_stat = os.lstat(file_path)
     except FileNotFoundError:
       LOG.error(f"calculate_total_size: The file '{file_path}' does not exist.")
+      continue
     except OSError as e:
       LOG.error(f"calculate_total_size: For the file '{file_path}' error occurred: {e}")
+      continue
+    if not stat.S_ISREG(part_stat.st_mode):
+      LOG.error(f"calculate_total_size: The path '{file_path}' is not a regular file.")
+      continue
+    total += part_stat.st_size
   return total
 
 
 def cleanup_upload_chunks(uuid, totalparts):
   if not uuid or totalparts is None:
     return
-  for index in range(totalparts):
-    file_path = os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{uuid}_{index}')
+  try:
+    files = get_upload_part_paths(uuid, totalparts)
+  except ValueError as error:
+    LOG.warning("Refusing to clean upload chunks for upload id '%s': %s", uuid, error)
+    return
+  for file_path in files:
     try:
       os.remove(file_path)
     except FileNotFoundError:
@@ -57,13 +162,68 @@ def cleanup_upload_chunks(uuid, totalparts):
       LOG.warning("Failed to remove temporary upload chunk '%s': %s", file_path, error)
 
 
+def cleanup_upload_part(part_info):
+  if part_info is None:
+    return
+  if not isinstance(part_info, dict):
+    LOG.warning('Refusing to clean malformed stored upload part metadata: %r', part_info)
+    return
+  upload_id = part_info.get('upload_id')
+  part_index = part_info.get('part_index')
+  if (
+    not upload_id
+    or not isinstance(part_index, int)
+    or isinstance(part_index, bool)
+    or part_index < 0
+  ):
+    LOG.warning('Refusing to clean malformed stored upload part metadata: %r', part_info)
+    return
+  try:
+    part_path = get_upload_part_path(upload_id, part_index)
+  except ValueError as error:
+    LOG.warning("Refusing to clean stored upload part for upload id '%s': %s", upload_id, error)
+    return
+  expected_device = part_info.get('device')
+  expected_inode = part_info.get('inode')
+  expected_size = part_info.get('size')
+  if any(
+    not isinstance(value, int) or isinstance(value, bool)
+    for value in (expected_device, expected_inode, expected_size)
+  ):
+    LOG.warning('Refusing to clean stored upload part without identity metadata: %r', part_info)
+    return
+  try:
+    part_stat = os.lstat(part_path)
+  except FileNotFoundError:
+    return
+  except OSError as error:
+    LOG.warning("Failed to inspect stored upload part '%s': %s", part_path, error)
+    return
+  if expected_device != part_stat.st_dev:
+    LOG.warning("Refusing to clean replaced upload part '%s': device changed", part_path)
+    return
+  if expected_inode != part_stat.st_ino:
+    LOG.warning("Refusing to clean replaced upload part '%s': inode changed", part_path)
+    return
+  if expected_size != part_stat.st_size:
+    LOG.warning("Refusing to clean replaced upload part '%s': size changed", part_path)
+    return
+  try:
+    os.remove(part_path)
+  except FileNotFoundError:
+    return
+  except OSError as error:
+    LOG.warning("Failed to remove stored upload part '%s': %s", part_path, error)
+
+
 def generate_chunks(uuid, totalparts, default_write_size=DEFAULT_WRITE_SIZE):
   fp = io.BytesIO()
   total = 0
-  files = [os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{uuid}_{i}') for i in range(totalparts)]
+  files = get_upload_part_paths(uuid, totalparts)
   try:
     for file_path in files:
-      with open(file_path, 'rb') as f:
+      descriptor = os.open(file_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+      with os.fdopen(descriptor, 'rb') as f:
         while True:
           # Read the file in portions, e.g., 1MB at a time
           portion = f.read(1 * 1024 * 1024)

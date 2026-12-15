@@ -15,16 +15,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import json
+import shutil
+import tempfile
+import urllib.parse
 from unittest.mock import Mock, patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.files.uploadhandler import MemoryFileUploadHandler, TemporaryFileUploadHandler
+from django.test import RequestFactory, TestCase
+from django.test.client import MULTIPART_CONTENT
 
-from filebrowser.api import rename, upload_file
+from filebrowser.api import rename, upload_chunks as api_upload_chunks, upload_file
 from filebrowser.conf import (
+  ARCHIVE_UPLOAD_TEMPDIR,
   MAX_FILE_SIZE_UPLOAD_LIMIT,
   RESTRICT_FILE_EXTENSIONS,
 )
+from filebrowser.utils import UploadPartError
+from hadoop.fs.upload import FineUploaderChunkedUploadHandler
 
 
 class TestSimpleFileUploadAPI:
@@ -442,3 +452,136 @@ class TestRenameAPI:
       assert response.content.decode('utf-8') == 'Missing required parameters: source_path and destination_path'
     finally:
       reset()
+
+
+class TestUploadChunksValidationAPI(TestCase):
+  def setup_method(self, method):
+    self.archive = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, self.archive, True)
+    reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(self.archive)
+    self.addCleanup(reset)
+
+  def _post(self, url, data, content_type=MULTIPART_CONTENT):
+    request = RequestFactory().post(url, data=data, content_type=content_type)
+    request.upload_handlers = [
+      FineUploaderChunkedUploadHandler(request),
+      MemoryFileUploadHandler(request),
+      TemporaryFileUploadHandler(request),
+    ]
+    return api_upload_chunks(request)
+
+  def _body(self, response):
+    return json.loads(response.content.decode('utf-8'))
+
+  def _url(self, **overrides):
+    params = {
+      'dest': '/tmp',
+      'qquuid': '123',
+      'qqfilename': 'test.txt',
+      'qqtotalfilesize': '5',
+      'qqtotalparts': '1',
+      'qqpartindex': '0',
+      'qqchunksize': '5',
+    }
+    params.update(overrides)
+    params = {key: value for key, value in params.items() if value is not None}
+    return '/api/v1/storage/upload/chunks?' + urllib.parse.urlencode(params)
+
+  def test_missing_totalparts_with_chunksize_cleans_stored_part(self):
+    url = self._url(qqtotalparts=None, qqchunksize='50', qqtotalfilesize='100')
+    with patch('filebrowser.api.perform_upload_task') as perform_upload_task:
+      response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'x' * 50)})
+
+    assert response.status_code == 409
+    assert self._body(response) == {'success': False, 'error': 'Upload part size mismatch'}
+    perform_upload_task.assert_not_called()
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_validation_failure_after_store_cleans_part(self):
+    with patch('filebrowser.api.validate_upload_part', side_effect=UploadPartError('Upload part size mismatch')):
+      response = self._post(self._url(), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 409
+    assert self._body(response)['success'] is False
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_unexpected_validation_error_after_store_cleans_part(self):
+    with patch('filebrowser.api.validate_upload_part', side_effect=RuntimeError('boom')):
+      response = self._post(self._url(), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 500
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_single_chunk_upload_task_value_error_cleans_part(self):
+    url = self._url(qqtotalparts=None, qqchunksize=None, qqpartindex=None)
+    with patch('filebrowser.api.perform_upload_task', side_effect=ValueError('bad upload')):
+      response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 400
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_single_chunk_upload_task_exception_cleans_part(self):
+    url = self._url(qqtotalparts=None, qqchunksize=None, qqpartindex=None)
+    with patch('filebrowser.api.perform_upload_task', side_effect=RuntimeError('boom')):
+      response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 500
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_valid_part_returns_200_and_keeps_part(self):
+    response = self._post(self._url(), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 200
+    assert self._body(response) == {'uuid': '123'}
+    assert os.path.getsize(os.path.join(self.archive, '123_0')) == 5
+
+  def test_valid_multipart_part_returns_200_and_keeps_part(self):
+    url = self._url(qqtotalparts='3', qqpartindex='1', qqchunksize='5', qqtotalfilesize='15')
+    response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 200
+    assert self._body(response) == {'uuid': '123'}
+    assert os.path.getsize(os.path.join(self.archive, '123_1')) == 5
+
+  def test_part_above_old_limit_returns_200_and_keeps_part(self):
+    url = self._url(qqtotalparts='10001', qqpartindex='10000', qqchunksize='5', qqtotalfilesize='50005')
+    response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 200
+    assert self._body(response) == {'uuid': '123'}
+    assert os.path.getsize(os.path.join(self.archive, '123_10000')) == 5
+
+  def test_invalid_totalparts_returns_400(self):
+    for totalparts in ('0', '-1'):
+      response = self._post(self._url(qqtotalparts=totalparts), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+      assert response.status_code == 400
+      assert os.listdir(self.archive) == []
+
+  def test_explicit_single_part_with_zero_chunksize_returns_200_and_keeps_part(self):
+    url = self._url(qqtotalparts='1', qqchunksize='0', qqtotalfilesize='5')
+    response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 200
+    assert self._body(response) == {'uuid': '123'}
+    assert os.path.getsize(os.path.join(self.archive, '123_0')) == 5
+
+  def test_early_error_cleans_prestored_part(self):
+    part_path = os.path.join(self.archive, '123_0')
+    with open(part_path, 'wb') as output:
+      output.write(b'hello')
+    part_stat = os.lstat(part_path)
+    request = RequestFactory().post(self._url(), data='{}', content_type='application/json')
+    request.META['chunk_upload_part'] = {
+      'upload_id': '123',
+      'part_index': 0,
+      'size': 5,
+      'device': part_stat.st_dev,
+      'inode': part_stat.st_ino,
+      'path': part_path,
+    }
+
+    response = api_upload_chunks(request)
+
+    assert response.status_code == 400
+    assert not os.path.exists(part_path)
