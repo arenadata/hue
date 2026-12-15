@@ -20,7 +20,6 @@ import re
 # FineUploader upload IDs are UUID-like strings. The same character set is used by
 # the chunk cleanup pattern in desktop.lib.temp_cleanup.
 UPLOAD_ID_PATTERN = re.compile(r'\A[A-Za-z0-9-]{1,64}\Z')
-MAX_UPLOAD_PARTS = 10000
 
 
 def is_safe_upload_id(upload_id):

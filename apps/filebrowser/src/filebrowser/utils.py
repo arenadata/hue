@@ -24,7 +24,7 @@ import redis
 
 from desktop.conf import TASK_SERVER_V2
 from desktop.lib.django_util import JsonResponse
-from desktop.lib.upload_lifecycle import MAX_UPLOAD_PARTS, is_safe_upload_id
+from desktop.lib.upload_lifecycle import is_safe_upload_id
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
 
 LOG = logging.getLogger()
@@ -80,7 +80,7 @@ def validate_upload_id(upload_id):
 
 
 def validate_total_parts(totalparts):
-  if not isinstance(totalparts, int) or isinstance(totalparts, bool) or not 1 <= totalparts <= MAX_UPLOAD_PARTS:
+  if not isinstance(totalparts, int) or isinstance(totalparts, bool) or totalparts < 1:
     raise ValueError('Invalid number of upload parts')
   return totalparts
 
@@ -174,7 +174,7 @@ def cleanup_upload_part(part_info):
     not upload_id
     or not isinstance(part_index, int)
     or isinstance(part_index, bool)
-    or not 0 <= part_index < MAX_UPLOAD_PARTS
+    or part_index < 0
   ):
     LOG.warning('Refusing to clean malformed stored upload part metadata: %r', part_info)
     return

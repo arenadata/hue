@@ -36,7 +36,7 @@ from desktop.lib import fsmanager
 from desktop.lib.exceptions_renderable import PopupException
 from desktop.lib.fsmanager import get_client
 from desktop.lib.temp_paths import ARCHIVE_TEMP_PREFIX
-from desktop.lib.upload_lifecycle import MAX_UPLOAD_PARTS, is_safe_upload_id
+from desktop.lib.upload_lifecycle import is_safe_upload_id
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR, RESTRICT_FILE_EXTENSIONS
 from filebrowser.utils import (
   calculate_total_size,
@@ -313,7 +313,7 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
       except (TypeError, ValueError):
         self._is_chunk_upload = False
       if (
-        not 1 <= self.qqtotalparts <= MAX_UPLOAD_PARTS
+        self.qqtotalparts < 1
         or not 0 <= self.qqpartindex < self.qqtotalparts
         or self.qqpartbyteoffset < 0
         or self.qqtotalfilesize < 0

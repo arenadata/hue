@@ -543,6 +543,21 @@ class TestUploadChunksValidationAPI(TestCase):
     assert self._body(response) == {'uuid': '123'}
     assert os.path.getsize(os.path.join(self.archive, '123_1')) == 5
 
+  def test_part_above_old_limit_returns_200_and_keeps_part(self):
+    url = self._url(qqtotalparts='10001', qqpartindex='10000', qqchunksize='5', qqtotalfilesize='50005')
+    response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 200
+    assert self._body(response) == {'uuid': '123'}
+    assert os.path.getsize(os.path.join(self.archive, '123_10000')) == 5
+
+  def test_invalid_totalparts_returns_400(self):
+    for totalparts in ('0', '-1'):
+      response = self._post(self._url(qqtotalparts=totalparts), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+      assert response.status_code == 400
+      assert os.listdir(self.archive) == []
+
   def test_explicit_single_part_with_zero_chunksize_returns_200_and_keeps_part(self):
     url = self._url(qqtotalparts='1', qqchunksize='0', qqtotalfilesize='5')
     response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})

@@ -155,6 +155,22 @@ def test_safe_chunk_request_consumes_data_and_writes_the_part(archive_dir):
   assert (archive_dir / '11111111-2222-3333-4444-555555555555_0').read_bytes() == b'hello'
 
 
+def test_chunk_above_old_limit_writes_the_part(archive_dir):
+  request = _chunk_request(
+    qqtotalparts='10001',
+    qqpartindex='10000',
+    qqchunksize='5',
+    qqtotalfilesize='50005',
+  )
+  handler = FineUploaderChunkedUploadHandler(request)
+
+  handler.new_file('hdfs_file', 'data.csv', 'text/csv', 5)
+
+  assert handler.receive_data_chunk(b'hello', 0) is None
+  assert handler.file_complete(5) is None
+  assert (archive_dir / '11111111-2222-3333-4444-555555555555_10000').read_bytes() == b'hello'
+
+
 def test_repeated_part_request_truncates_instead_of_appending(archive_dir):
   part_path = archive_dir / '11111111-2222-3333-4444-555555555555_0'
 

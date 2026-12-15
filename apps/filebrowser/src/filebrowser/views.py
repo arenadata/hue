@@ -70,7 +70,7 @@ from desktop.lib.i18n import smart_str
 from desktop.lib.paths import SAFE_CHARACTERS_URI, SAFE_CHARACTERS_URI_COMPONENTS
 from desktop.lib.tasks.compress_files.compress_utils import compress_files_in_hdfs
 from desktop.lib.tasks.extract_archive.extract_utils import extract_archive_in_hdfs
-from desktop.lib.upload_lifecycle import MAX_UPLOAD_PARTS, is_safe_upload_id
+from desktop.lib.upload_lifecycle import is_safe_upload_id
 from desktop.lib.view_util import is_ajax
 from desktop.views import serve_403_error
 from filebrowser.conf import (
@@ -1543,7 +1543,7 @@ def extract_upload_data(request, method):
 
   if not is_safe_upload_id(qquuid):
     raise ValueError('Invalid or missing upload id')
-  if not 1 <= qqtotalparts <= MAX_UPLOAD_PARTS:
+  if qqtotalparts < 1:
     raise ValueError('Invalid number of upload parts')
   if not 0 <= qqpartindex < qqtotalparts:
     raise ValueError('Invalid upload part index')

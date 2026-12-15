@@ -20,7 +20,6 @@ import uuid
 
 import pytest
 
-from desktop.lib.upload_lifecycle import MAX_UPLOAD_PARTS
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
 from filebrowser.utils import (
   UploadPartError,
@@ -33,6 +32,7 @@ from filebrowser.utils import (
   get_upload_part_size,
   validate_chunk_destination,
   validate_chunk_filename,
+  validate_total_parts,
   validate_upload_part,
 )
 
@@ -75,10 +75,24 @@ def test_get_upload_part_paths_rejects_unsafe_upload_ids(upload_id):
     get_upload_part_paths(upload_id, 1)
 
 
-@pytest.mark.parametrize('totalparts', [0, -1, MAX_UPLOAD_PARTS + 1])
+@pytest.mark.parametrize('totalparts', [0, -1])
 def test_get_upload_part_paths_rejects_invalid_part_counts(totalparts):
   with pytest.raises(ValueError):
     get_upload_part_paths(str(uuid.uuid4()), totalparts)
+
+
+@pytest.mark.parametrize('totalparts', [1, 10000, 10001])
+def test_validate_total_parts_accepts_positive_ints(totalparts):
+  assert validate_total_parts(totalparts) == totalparts
+
+
+def test_get_upload_part_paths_accepts_more_than_old_limit():
+  upload_id = str(uuid.uuid4())
+
+  paths = get_upload_part_paths(upload_id, 10001)
+
+  assert len(paths) == 10001
+  assert paths[-1].endswith(f'{upload_id}_10000')
 
 
 def test_calculate_total_size_rejects_unsafe_upload_id():
@@ -88,7 +102,7 @@ def test_calculate_total_size_rejects_unsafe_upload_id():
 
 def test_cleanup_upload_chunks_ignores_unsafe_upload_id():
   cleanup_upload_chunks('../x', 1)
-  cleanup_upload_chunks(str(uuid.uuid4()), MAX_UPLOAD_PARTS + 1)
+  cleanup_upload_chunks(str(uuid.uuid4()), 0)
 
 
 @pytest.fixture
@@ -245,13 +259,43 @@ def test_cleanup_upload_part_ignores_missing_and_malformed_metadata(archive_dir)
     {'upload_id': upload_id, 'part_index': '0'},
     {'upload_id': upload_id, 'part_index': True},
     {'upload_id': upload_id, 'part_index': -1},
-    {'upload_id': upload_id, 'part_index': MAX_UPLOAD_PARTS},
     {'upload_id': upload_id, 'part_index': 0},
   ):
     cleanup_upload_part(part_info)
 
   assert part.read_bytes() == b'part'
   assert victim.read_bytes() == b'victim'
+
+
+def test_cleanup_upload_part_removes_part_index_above_old_limit(archive_dir):
+  upload_id = str(uuid.uuid4())
+  part_index = 10001
+  part = archive_dir / f'{upload_id}_{part_index}'
+  part.write_bytes(b'part')
+  part_stat = os.lstat(part)
+
+  cleanup_upload_part({
+    'upload_id': upload_id,
+    'part_index': part_index,
+    'size': 4,
+    'device': part_stat.st_dev,
+    'inode': part_stat.st_ino,
+  })
+
+  assert not part.exists()
+
+
+def test_generate_chunks_assembles_more_than_old_limit_in_numeric_order(archive_dir):
+  upload_id = str(uuid.uuid4())
+  totalparts = 10001
+  for index in range(totalparts):
+    (archive_dir / f'{upload_id}_{index}').write_bytes(bytes([65 + index % 26]))
+  expected = bytes(65 + index % 26 for index in range(totalparts))
+
+  chunks = [chunk.read() for chunk, _total in generate_chunks(upload_id, totalparts)]
+
+  assert b''.join(chunks) == expected
+  assert not any(name.startswith(f'{upload_id}_') for name in os.listdir(archive_dir))
 
 
 def test_cleanup_upload_part_ignores_supplied_path(archive_dir):
