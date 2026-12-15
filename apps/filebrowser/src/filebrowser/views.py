@@ -101,7 +101,13 @@ from filebrowser.forms import (
 from filebrowser.lib import xxd
 from filebrowser.lib.archives import archive_factory
 from filebrowser.lib.rwx import filetype, rwx
-from filebrowser.utils import cleanup_upload_chunks
+from filebrowser.utils import (
+  UploadPartError,
+  cleanup_upload_chunks,
+  validate_chunk_destination,
+  validate_chunk_filename,
+  validate_upload_part,
+)
 from hadoop.conf import UPLOAD_CHUNK_SIZE
 from hadoop.core_site import get_trash_interval
 from hadoop.fs.exceptions import WebHdfsException
@@ -1527,6 +1533,11 @@ def extract_upload_data(request, method):
   qqtotalfilesize = int(data.get('qqtotalfilesize', 0))
   qqtotalparts = int(data.get('qqtotalparts', 1))
   qqchunksize = int(data.get('qqchunksize', 0))
+  dest = validate_chunk_destination(data.get('dest'))
+  qqfilename = validate_chunk_filename(data.get('qqfilename'))
+  input_name = data.get('inputName')
+  if input_name and input_name != 'hdfs_file':
+    raise ValueError('Unsupported upload file field')
 
   if not is_safe_upload_id(qquuid):
     raise ValueError('Invalid or missing upload id')
@@ -1543,9 +1554,9 @@ def extract_upload_data(request, method):
     "qqpartbyteoffset": qqpartbyteoffset,
     "qqtotalfilesize": qqtotalfilesize,
     "qqtotalparts": qqtotalparts,
-    "qqfilename": data.get('qqfilename'),
+    "qqfilename": qqfilename,
     "qqchunksize": qqchunksize,
-    "dest": data.get('dest', None),
+    "dest": dest,
     "fileFieldLabel": data.get('fileFieldLabel')
   }
   return chunks
@@ -1563,10 +1574,17 @@ def upload_chunks(request):
     - uuid: A string representing the unique identifier for the uploaded file.
     - error: A string representing the error message if the upload failed.
   """
+  if (request.content_type or '').split(';')[0].strip().lower() != 'multipart/form-data':
+    return JsonResponse({'success': False, 'error': 'Chunk upload requires multipart/form-data'}, status=400)
+
   try:
     chunks = extract_upload_data(request, "GET")
   except (TypeError, ValueError) as error:
     return JsonResponse({'success': False, 'error': str(error)}, status=400)
+
+  total_parts = int(request.GET.get("qqtotalparts", 0))
+  if total_parts > 0 and chunks['qqchunksize'] <= 0:
+    return JsonResponse({'success': False, 'error': 'Invalid chunk size'}, status=400)
 
   try:
     for _ in request.FILES.values():  # This processes the upload.
@@ -1574,12 +1592,23 @@ def upload_chunks(request):
   except StopUpload:
     return JsonResponse({'success': False, 'error': 'Error in upload'}, status=500)
 
+  if 'chunk_upload_part' not in request.META:
+    return JsonResponse({'success': False, 'error': 'Upload part was not stored'}, status=409)
+
+  expected_size = chunks['qqchunksize'] if total_parts > 0 else chunks['qqtotalfilesize']
+  if (total_parts > 0 and expected_size <= 0) or expected_size < 0:
+    return JsonResponse({'success': False, 'error': 'Invalid upload size'}, status=400)
+  try:
+    validate_upload_part(chunks['qquuid'], chunks['qqtotalparts'], chunks['qqpartindex'], expected_size)
+  except UploadPartError as error:
+    return JsonResponse({'success': False, 'error': str(error)}, status=409)
+
   # case where file is larger than the single chunk size
-  if int(request.GET.get("qqtotalparts", 0)) > 0:
+  if total_parts > 0:
     return JsonResponse({'success': True, 'uuid': chunks['qquuid']})
 
   # case where file is smaller than the chunk size
-  if int(request.GET.get("qqtotalparts", 0)) == 0:
+  if total_parts == 0:
     try:
       response = perform_upload_task(request, **chunks)
       return JsonResponse(response)
@@ -1587,7 +1616,6 @@ def upload_chunks(request):
       return JsonResponse({'success': False, 'error': str(error)}, status=400)
     except Exception as e:
       return JsonResponse({'success': False, 'error': 'Error in upload %s' % str(e)}, status=500)
-  return JsonResponse({'success': False, 'error': 'Unsupported request method'}, status=400)
 
 
 @require_http_methods(["POST"])

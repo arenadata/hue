@@ -22,7 +22,17 @@ import pytest
 
 from desktop.lib.upload_lifecycle import MAX_UPLOAD_PARTS
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
-from filebrowser.utils import calculate_total_size, cleanup_upload_chunks, generate_chunks, get_upload_part_paths
+from filebrowser.utils import (
+  UploadPartError,
+  calculate_total_size,
+  cleanup_upload_chunks,
+  generate_chunks,
+  get_upload_part_paths,
+  get_upload_part_size,
+  validate_chunk_destination,
+  validate_chunk_filename,
+  validate_upload_part,
+)
 
 
 def _write_parts(upload_id, total_parts, size=1024):
@@ -77,3 +87,114 @@ def test_calculate_total_size_rejects_unsafe_upload_id():
 def test_cleanup_upload_chunks_ignores_unsafe_upload_id():
   cleanup_upload_chunks('../x', 1)
   cleanup_upload_chunks(str(uuid.uuid4()), MAX_UPLOAD_PARTS + 1)
+
+
+@pytest.fixture
+def archive_dir(tmp_path):
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(tmp_path))
+  try:
+    yield tmp_path
+  finally:
+    reset()
+
+
+@pytest.mark.parametrize(
+  'destination',
+  [
+    '/tmp/adh9734',
+    'hdfs://namenode/tmp',
+    's3a://bucket/tmp',
+    'abfs://container/tmp',
+    'ofs://volume/bucket',
+    'local://tmp',
+    's3a:/bucket',
+  ],
+)
+def test_validate_chunk_destination_accepts_supported_destinations(destination):
+  assert validate_chunk_destination(destination) == destination
+
+
+@pytest.mark.parametrize(
+  'destination',
+  ['', None, 'http://evil.example/path', 'file:///tmp/x', 'gs://bucket/tmp', 'relative/path', 'javascript:alert(1)'],
+)
+def test_validate_chunk_destination_rejects_invalid_destinations(destination):
+  with pytest.raises(ValueError):
+    validate_chunk_destination(destination)
+
+
+@pytest.mark.parametrize('filename', ['data.csv', 'данные.csv', 'a b.txt', 'file_1.bin'])
+def test_validate_chunk_filename_accepts_safe_names(filename):
+  assert validate_chunk_filename(filename) == filename
+
+
+@pytest.mark.parametrize('filename', ['', None, '.', '..', '../x', 'a/b', 'a\\b', 'a\x00b'])
+def test_validate_chunk_filename_rejects_unsafe_names(filename):
+  with pytest.raises(ValueError):
+    validate_chunk_filename(filename)
+
+
+def test_get_upload_part_size_returns_regular_file_size(archive_dir):
+  upload_id = str(uuid.uuid4())
+  part_path = archive_dir / f'{upload_id}_0'
+  part_path.write_bytes(b'hello')
+
+  assert get_upload_part_size(upload_id, 1, 0) == 5
+
+
+def test_get_upload_part_size_returns_none_for_missing_or_unsafe_entries(archive_dir):
+  upload_id = str(uuid.uuid4())
+
+  assert get_upload_part_size(upload_id, 1, 0) is None
+
+  (archive_dir / f'{upload_id}_0').mkdir()
+  assert get_upload_part_size(upload_id, 1, 0) is None
+
+  target = archive_dir / 'target'
+  target.write_bytes(b'hello')
+  try:
+    os.symlink(str(target), str(archive_dir / f'{upload_id}_1'))
+  except (OSError, NotImplementedError):
+    pytest.skip('symlinks are unavailable on this platform')
+  assert get_upload_part_size(upload_id, 2, 1) is None
+
+
+def test_calculate_total_size_ignores_symlink_parts(archive_dir):
+  upload_id = str(uuid.uuid4())
+  target = archive_dir / 'target'
+  target.write_bytes(b'secret')
+  try:
+    os.symlink(str(target), str(archive_dir / f'{upload_id}_0'))
+  except (OSError, NotImplementedError):
+    pytest.skip('symlinks are unavailable on this platform')
+
+  assert calculate_total_size(upload_id, 1) == 0
+
+
+def test_generate_chunks_does_not_follow_symlink_parts(archive_dir):
+  upload_id = str(uuid.uuid4())
+  target = archive_dir / 'target'
+  target.write_bytes(b'secret')
+  link = archive_dir / f'{upload_id}_0'
+  try:
+    os.symlink(str(target), str(link))
+  except (OSError, NotImplementedError):
+    pytest.skip('symlinks are unavailable on this platform')
+
+  with pytest.raises(OSError):
+    list(generate_chunks(upload_id, 1))
+
+  assert target.exists()
+  assert not os.path.lexists(str(link))
+
+
+def test_validate_upload_part_reports_missing_and_wrong_size(archive_dir):
+  upload_id = str(uuid.uuid4())
+
+  with pytest.raises(UploadPartError):
+    validate_upload_part(upload_id, 1, 0, 5)
+
+  (archive_dir / f'{upload_id}_0').write_bytes(b'hi')
+  with pytest.raises(UploadPartError):
+    validate_upload_part(upload_id, 1, 0, 5)
+  assert validate_upload_part(upload_id, 1, 0, 2) == 2

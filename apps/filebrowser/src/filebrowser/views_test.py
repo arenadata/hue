@@ -19,6 +19,7 @@ import os
 import re
 import json
 import stat
+import shutil
 import logging
 import tempfile
 import urllib.error
@@ -34,8 +35,11 @@ import pytest
 import pyarrow as pa
 import pyarrow.parquet as pq
 from avro import datafile, io, schema
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.files.uploadhandler import MemoryFileUploadHandler, TemporaryFileUploadHandler
 from django.http import HttpResponse
-from django.test import TestCase
+from django.test import RequestFactory, TestCase
+from django.test.client import MULTIPART_CONTENT
 from django.urls import reverse
 from django.utils.translation import gettext_lazy as _
 
@@ -47,11 +51,17 @@ from desktop.conf import OZONE, RAZ, is_ofs_enabled, is_oozie_enabled
 from desktop.lib.django_test_util import make_logged_in_client
 from desktop.lib.test_utils import add_permission, add_to_group, grant_access, remove_from_group
 from desktop.lib.view_util import location_to_url
-from filebrowser.conf import ENABLE_EXTRACT_UPLOADED_ARCHIVE, MAX_SNAPPY_DECOMPRESSION_SIZE, REMOTE_STORAGE_HOME
+from filebrowser.conf import (
+  ARCHIVE_UPLOAD_TEMPDIR,
+  ENABLE_EXTRACT_UPLOADED_ARCHIVE,
+  MAX_SNAPPY_DECOMPRESSION_SIZE,
+  REMOTE_STORAGE_HOME,
+)
 from filebrowser.lib.rwx import expand_mode
-from filebrowser.views import _normalize_path, _read_parquet, snappy_installed
+from filebrowser.views import _normalize_path, _read_parquet, snappy_installed, upload_chunks
 from hadoop import pseudo_hdfs4
 from hadoop.conf import UPLOAD_CHUNK_SIZE
+from hadoop.fs.upload import FineUploaderChunkedUploadHandler
 from hadoop.fs.webhdfs import WebHdfs
 from useradmin.models import User
 
@@ -1540,7 +1550,7 @@ class UploadChunksTestCase(TestCase):
     response = self.client.post(url, {'filename': self.filename})
     assert response.status_code == 200
     # In Test Setup HDFS is not available, so it will fail
-    assert response.json()['success'] is False
+    assert json.loads(response.content)['success'] is False
 
   def test_upload_chunks_large_file(self):
     pytest.skip("Skipping due to failures with pytest, investigation ongoing.")
@@ -1549,8 +1559,8 @@ class UploadChunksTestCase(TestCase):
     url += 'qqchunksize=2000000&qqtotalparts=36&qqtotalfilesize=71138958&qqfilename=ym_2020.csv&qquuid=123'
     response = self.client.post(url, {'filename': self.filename})
     assert response.status_code == 200
-    assert response.json()['success'] is True
-    assert response.json()['uuid'] == '123'
+    assert json.loads(response.content)['success'] is True
+    assert json.loads(response.content)['uuid'] == '123'
 
   def test_upload_chunks_small_file(self):
     pytest.skip("Skipping due to failures with pytest, investigation ongoing.")
@@ -1559,7 +1569,7 @@ class UploadChunksTestCase(TestCase):
     response = self.client.post(url, {'qqtotalfilesize': 1000, 'qquuid': '123'})
     assert response.status_code == 200
     # In Test Setup HDFS is not available, so it will fail
-    assert response.json()['success'] is False
+    assert json.loads(response.content)['success'] is False
 
   def test_upload_chunks_error(self):
     pytest.skip("Skipping due to failures with pytest, investigation ongoing.")
@@ -1572,6 +1582,98 @@ class UploadChunksTestCase(TestCase):
       assert e.json()['success'] is False
       assert e.json()['error'] == 'Error in upload'
     assert response.status_code == 200
+
+
+class UploadChunksValidationTestCase(TestCase):
+  def setup_method(self, method):
+    self.archive = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, self.archive, True)
+    reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(self.archive)
+    self.addCleanup(reset)
+
+  def _post(self, url, data, content_type=MULTIPART_CONTENT):
+    request = RequestFactory().post(url, data=data, content_type=content_type)
+    request.upload_handlers = [
+      FineUploaderChunkedUploadHandler(request),
+      MemoryFileUploadHandler(request),
+      TemporaryFileUploadHandler(request),
+    ]
+    return upload_chunks(request)
+
+  def _body(self, response):
+    return json.loads(response.content.decode('utf-8'))
+
+  def _url(self, **overrides):
+    params = {
+      'dest': '/tmp',
+      'qquuid': '123',
+      'qqfilename': 'test.txt',
+      'qqtotalfilesize': '5',
+      'qqtotalparts': '1',
+      'qqpartindex': '0',
+      'qqchunksize': '5',
+    }
+    params.update(overrides)
+    return '/filebrowser/upload/chunks/file?' + urllib.parse.urlencode(params)
+
+  def test_missing_part_returns_409(self):
+    response = self._post(self._url(), {})
+
+    assert response.status_code == 409
+    assert self._body(response)['success'] is False
+
+  def test_wrong_field_returns_409(self):
+    response = self._post(self._url(), {'other': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 409
+    assert self._body(response)['success'] is False
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_wrong_part_size_returns_409(self):
+    response = self._post(self._url(), {'hdfs_file': SimpleUploadedFile('test.txt', b'hi')})
+
+    assert response.status_code == 409
+    assert self._body(response)['success'] is False
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_valid_part_returns_200(self):
+    response = self._post(self._url(), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 200
+    assert self._body(response)['success'] is True
+    assert os.path.getsize(os.path.join(self.archive, '123_0')) == 5
+
+  def test_invalid_destination_returns_400(self):
+    response = self._post(self._url(dest='http://evil.example/path'), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 400
+    assert self._body(response)['success'] is False
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_non_multipart_returns_400(self):
+    response = self._post(self._url(), '{}', content_type='application/json')
+
+    assert response.status_code == 400
+    assert self._body(response)['success'] is False
+
+  def test_extra_path_does_not_write_a_part(self):
+    url = self._url().replace('/filebrowser/upload/chunks/file', '/filebrowser/upload/chunks-extra')
+    response = self._post(url, {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 409
+    assert not os.path.exists(os.path.join(self.archive, '123_0'))
+
+  def test_unsafe_filename_returns_400(self):
+    response = self._post(self._url(qqfilename='../test.txt'), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 400
+    assert self._body(response)['success'] is False
+
+  def test_unsupported_input_name_returns_400(self):
+    response = self._post(self._url(inputName='file'), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+
+    assert response.status_code == 400
+    assert self._body(response)['success'] is False
 
 
 @pytest.mark.django_db

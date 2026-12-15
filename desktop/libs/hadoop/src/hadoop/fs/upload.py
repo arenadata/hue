@@ -23,6 +23,7 @@ import os
 import time
 import errno
 import logging
+import tempfile
 import posixpath
 import unicodedata
 from builtins import object
@@ -34,9 +35,10 @@ import hadoop.cluster
 from desktop.lib import fsmanager
 from desktop.lib.exceptions_renderable import PopupException
 from desktop.lib.fsmanager import get_client
+from desktop.lib.temp_paths import ARCHIVE_TEMP_PREFIX
 from desktop.lib.upload_lifecycle import MAX_UPLOAD_PARTS, is_safe_upload_id
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR, RESTRICT_FILE_EXTENSIONS
-from filebrowser.utils import calculate_total_size, generate_chunks
+from filebrowser.utils import calculate_total_size, generate_chunks, validate_chunk_destination, validate_chunk_filename
 from hadoop.conf import UPLOAD_CHUNK_SIZE
 from hadoop.fs.exceptions import WebHdfsException
 
@@ -44,13 +46,29 @@ LOG = logging.getLogger()
 
 UPLOAD_SUBDIR = 'hue-uploads'
 
+CHUNK_UPLOAD_PATHS = frozenset((
+  '/filebrowser/upload/chunks',
+  '/filebrowser/upload/chunks/file',
+  '/api/v1/storage/upload/chunks',
+))
+
+
+def _chunk_request_path(request):
+  return (getattr(request, 'path_info', '') or request.META.get('PATH_INFO', '') or getattr(request, 'path', '')).rstrip('/')
+
+
+def _is_chunk_endpoint_path(request):
+  return '/upload/chunks' in _chunk_request_path(request)
+
 
 def _is_chunk_request(request):
-  # The qquuid is part of the chunk protocol, but only the chunk endpoint may
+  # The qquuid is part of the chunk protocol, but only the exact chunk endpoint may
   # activate the chunk handler. A classic upload with a stray qquuid must still
   # be handled by the storage upload handlers and their extension checks.
-  path = getattr(request, 'path', '') or request.META.get('PATH_INFO', '')
-  return bool(request.GET.get('qquuid')) and '/upload/chunks' in path
+  if not request.GET.get('qquuid'):
+    return False
+
+  return _chunk_request_path(request) in CHUNK_UPLOAD_PATHS
 
 
 def _is_hdfs_destination(destination):
@@ -263,7 +281,21 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
     self.qqtotalparts = 1
     self.qqchunksize = 0
     self._starttime = time.time()
-    self._is_chunk_upload = is_safe_upload_id(self.qquuid) and _is_chunk_request(self.request)
+    self._temp_file = None
+    self._temp_path = None
+    self._expected_field_name = self.request.GET.get('inputName') or 'hdfs_file'
+    self._is_chunk_upload = (
+      is_safe_upload_id(self.qquuid)
+      and _is_chunk_request(self.request)
+      and self._expected_field_name == 'hdfs_file'
+    )
+    if self._is_chunk_upload:
+      try:
+        validate_chunk_destination(self.request.GET.get('dest'))
+        validate_chunk_filename(self.qqfilename)
+      except ValueError as error:
+        LOG.warning('Ignoring chunk upload %s: %s', self.qquuid, error)
+        self._is_chunk_upload = False
 
     if self._is_chunk_upload:
       try:
@@ -280,6 +312,7 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
         or self.qqpartbyteoffset < 0
         or self.qqtotalfilesize < 0
         or self.qqchunksize < 0
+        or (self.qqtotalparts > 1 and self.qqchunksize == 0)
       ):
         self._is_chunk_upload = False
 
@@ -287,21 +320,41 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
       os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{self.qquuid}_{self.qqpartindex}')
       if self._is_chunk_upload else None
     )
+    self._expected_size = self.qqchunksize if self.qqchunksize > 0 else self.qqtotalfilesize
+
+  def _cleanup_temp(self):
+    if self._temp_file is not None:
+      try:
+        self._temp_file.close()
+      finally:
+        self._temp_file = None
+    if self._temp_path is not None:
+      try:
+        os.unlink(self._temp_path)
+      except OSError:
+        pass
+      self._temp_path = None
 
   def new_file(self, field_name, file_name, *args, **kwargs):
     # Keep this handler passive during handler initialization. For a chunk request
     # receive_data_chunk consumes the body; for a non-chunk request it returns the
     # data to the next handler.
+    if self._is_chunk_upload and field_name != self._expected_field_name:
+      LOG.warning('Ignoring chunk upload %s: unexpected field name', self.qquuid)
+      self._is_chunk_upload = False
+      self.chunk_file_path = None
+      self._cleanup_temp()
     if self._is_chunk_upload:
       try:
-        descriptor = os.open(
-          self.chunk_file_path,
-          os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0),
-          0o600,
+        descriptor, self._temp_path = tempfile.mkstemp(
+          prefix=f'{ARCHIVE_TEMP_PREFIX}{self.qquuid}_{self.qqpartindex}.',
+          suffix='.tmp',
+          dir=ARCHIVE_UPLOAD_TEMPDIR.get(),
         )
-        os.close(descriptor)
+        self._temp_file = os.fdopen(descriptor, 'wb')
       except OSError as error:
-        LOG.error('Cannot prepare chunk file %s: %s', self.chunk_file_path, error)
+        LOG.error('Cannot prepare chunk temp file for %s: %s', self.qquuid, error)
+        self._cleanup_temp()
         raise StopUpload()
     return None
 
@@ -312,21 +365,14 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
     - raw_data (bytes): The raw data of the chunk being uploaded.
     - start (int): The starting byte offset of the chunk within the file.
     """
-    if not self._is_chunk_upload:
+    if not self._is_chunk_upload or self._temp_file is None:
       return raw_data
 
     try:
-      descriptor = os.open(
-        self.chunk_file_path,
-        os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0),
-        0o600,
-      )
-      try:
-        os.write(descriptor, raw_data)
-      finally:
-        os.close(descriptor)
+      self._temp_file.write(raw_data)
     except OSError as error:
-      LOG.error('Cannot write chunk file %s: %s', self.chunk_file_path, error)
+      LOG.error('Cannot write chunk temp file for %s: %s', self.qquuid, error)
+      self._cleanup_temp()
       raise StopUpload()
 
     return None
@@ -340,9 +386,45 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
     if not self._is_chunk_upload:
       return None
 
+    try:
+      if self._temp_file is not None:
+        self._temp_file.flush()
+        self._temp_file.close()
+        self._temp_file = None
+      actual_size = os.path.getsize(self._temp_path)
+      if actual_size != self._expected_size:
+        LOG.warning(
+          'Discarding chunk %s_%s: expected %s bytes, got %s',
+          self.qquuid,
+          self.qqpartindex,
+          self._expected_size,
+          actual_size,
+        )
+        self._cleanup_temp()
+        return None
+      os.replace(self._temp_path, self.chunk_file_path)
+      self._temp_path = None
+      self.request.META['chunk_upload_part'] = {
+        'path': self.chunk_file_path,
+        'size': actual_size,
+        'upload_id': self.qquuid,
+        'part_index': self.qqpartindex,
+      }
+    except OSError as error:
+      LOG.error('Cannot finalize chunk %s_%s: %s', self.qquuid, self.qqpartindex, error)
+      self._cleanup_temp()
+      return None
+
     elapsed = time.time() - self._starttime
     LOG.debug('Uploaded %s bytes %s to in %s seconds' % (file_size, self.chunk_file_path, elapsed))
     return None
+
+  def upload_interrupted(self):
+    self._cleanup_temp()
+
+  def upload_complete(self):
+    if self._temp_path is not None:
+      self._cleanup_temp()
 
 
 # Deprecated and core logic to be replaced with HDFSNewFileUploadHandler
@@ -381,8 +463,9 @@ class HDFSfileUploadHandler(FileUploadHandler):
       LOG.debug("Chunk size = %d" % FileUploadHandler.chunk_size)
 
   def new_file(self, field_name, file_name, *args, **kwargs):
-    # Chunked uploads are handled by FineUploaderChunkedUploadHandler.
-    if _is_chunk_request(self.request):
+    # Chunk endpoints are handled by FineUploaderChunkedUploadHandler, including
+    # malformed/extra chunk paths that the exact allowlist rejects.
+    if _is_chunk_endpoint_path(self.request):
       return
 
     # Detect "HDFS" in the field name.
