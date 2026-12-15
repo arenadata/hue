@@ -45,14 +45,14 @@ LOG = logging.getLogger(__name__)
 
 LOCK_FILE_NAME = TEMP_CLEANUP_LOCK_NAME
 SERVER_COMMANDS = ('runserver', 'rungunicornserver', 'runcpserver')
-DJANGO_UPLOAD_PATTERN = re.compile(r'^tmp.*\.upload(?:\..+)?$')
+DJANGO_UPLOAD_PATTERN = re.compile(r'^tmp.*\.upload(?:\..+)?\Z')
 INDEXER_STAGING_PATTERN = re.compile(
-  r'^(?:%s)?[^/]+_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[^/]*;.*\.csv$'
+  r'^(?:%s)?[^/]+_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[^/]*;.*\.csv\Z'
   % re.escape(INDEXER_STAGING_PREFIX),
   re.IGNORECASE,
 )
-ARCHIVE_PART_PATTERN = re.compile(r'^(?P<upload_id>[A-Za-z0-9-]+)_(?P<part_index>\d+)$')
-MALFORMED_CHUNK_PATTERN = re.compile(r'^_(?P<part_index>\d+)$')
+ARCHIVE_PART_PATTERN = re.compile(r'^(?P<upload_id>[A-Za-z0-9-]+)_(?P<part_index>\d+)\Z')
+MALFORMED_CHUNK_PATTERN = re.compile(r'^_(?P<part_index>\d+)\Z')
 
 _service = None
 _service_guard = threading.Lock()

@@ -36,6 +36,13 @@ def _touch_old(path, hours=2):
   os.utime(path, (timestamp, timestamp))
 
 
+def _write_newline_file(path):
+  try:
+    path.write_text('data\n')
+  except OSError:
+    pytest.skip('newline filenames are unavailable on this platform')
+
+
 def _make_mako_dir(path, with_data=False):
   module = path / 'desktop'
   module.mkdir(parents=True)
@@ -435,6 +442,17 @@ def test_cleanup_django_uploads_only_removes_upload_files(tmp_path):
   assert str(old_upload) in removed
 
 
+def test_cleanup_django_uploads_keeps_newline_suffix(tmp_path):
+  old_upload = tmp_path / 'tmpabc.upload\n'
+  _write_newline_file(old_upload)
+  _touch_old(old_upload)
+
+  removed = temp_cleanup.cleanup_django_uploads(str(tmp_path), ttl_hours=1)
+
+  assert old_upload.exists()
+  assert str(old_upload) not in removed
+
+
 def test_cleanup_indexer_staging_only_removes_hue_staging(tmp_path):
   old_new = tmp_path / 'hue_indexer_alice_11111111-2222-3333-4444-555555555555:data;abc.csv'
   fresh_new = tmp_path / 'hue_indexer_alice_11111111-2222-3333-4444-555555555555:data;def.csv'
@@ -454,6 +472,17 @@ def test_cleanup_indexer_staging_only_removes_hue_staging(tmp_path):
   assert unrelated.exists()
   assert str(old_new) in removed
   assert str(old_legacy) in removed
+
+
+def test_cleanup_indexer_staging_keeps_newline_suffix(tmp_path):
+  old_new = tmp_path / 'hue_indexer_alice_11111111-2222-3333-4444-555555555555:data;abc.csv\n'
+  _write_newline_file(old_new)
+  _touch_old(old_new)
+
+  removed = temp_cleanup.cleanup_indexer_staging(str(tmp_path), ttl_hours=1)
+
+  assert old_new.exists()
+  assert str(old_new) not in removed
 
 
 def test_cleanup_indexer_config_dirs_only_removes_hue_prefix(tmp_path):
@@ -960,3 +989,32 @@ def test_cleanup_archive_tempdir_dry_run_does_not_report_zero_part_by_default(tm
   assert str(zero_part) not in removed
   assert zero_part.exists()
   assert 'malformed_orphan' not in caplog.text
+
+
+def test_cleanup_archive_tempdir_keeps_newline_suffix_zero_part(tmp_path):
+  archive = tmp_path / 'hue_uploads'
+  archive.mkdir()
+  zero_part = archive / '_0\n'
+  _write_newline_file(zero_part)
+  _touch_old(zero_part)
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1, clean_malformed_chunks=True)
+
+  assert str(zero_part) not in removed
+  assert zero_part.exists()
+
+
+def test_cleanup_archive_tempdir_keeps_newline_suffix_chunk_part(tmp_path):
+  archive = tmp_path / 'hue_uploads'
+  archive.mkdir()
+  part = archive / '11111111-2222-3333-4444-555555555555_0\n'
+  _write_newline_file(part)
+  _touch_old(part)
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1)
+  assert str(part) not in removed
+  assert part.exists()
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1, clean_malformed_chunks=True)
+  assert str(part) not in removed
+  assert part.exists()
