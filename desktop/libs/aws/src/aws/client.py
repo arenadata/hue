@@ -16,9 +16,15 @@
 from __future__ import absolute_import
 
 from builtins import str, object
+from http.client import HTTPSConnection
 import logging
 import os
+import ssl
+from urllib.parse import urlsplit
+
 import boto
+from boto.connection import HTTPResponse
+from boto.s3.connection import S3Connection
 
 from aws import conf as aws_conf
 from aws.s3.s3connection import RazS3Connection
@@ -96,10 +102,38 @@ class CredentialProviderIDBroker(object):
     return self.idbroker.get_cab().get('Credentials')
 
 
+class S3ConnectionWithTLSVerification(S3Connection):
+  def __init__(self, ssl_cert_ca_verify, **kwargs):
+    super().__init__(**kwargs)
+    ca_file = self.ca_certificates_file if boto.config.has_option('Boto', 'ca_certificates_file') else None
+    self._ssl_context = ssl.create_default_context(cafile=ca_file) if ssl_cert_ca_verify else ssl._create_unverified_context()
+    self.http_unretryable_exceptions.append(ssl.SSLCertVerificationError)
+
+  def new_http_connection(self, host, port, is_secure):
+    if not is_secure:
+      return super().new_http_connection(host, port, is_secure)
+
+    host = boto.utils.parse_host(host or self.server_name())
+    kwargs = dict(self.http_connection_kwargs, context=self._ssl_context)
+    if self.use_proxy and not self.skip_proxy(host):
+      connection = HTTPSConnection(self.proxy, int(self.proxy_port), **kwargs)
+      headers = self.get_proxy_auth_header() if self.proxy_user and self.proxy_pass else {}
+      connection.set_tunnel(host, port, headers=headers)
+    else:
+      connection = HTTPSConnection(host, port, **kwargs)
+    if self.debug > 1:
+      connection.set_debuglevel(self.debug)
+    connection.response_class = HTTPResponse
+    return connection
+
+  def prefix_proxy_to_path(self, path, host=None):
+    return path if self.is_secure else super().prefix_proxy_to_path(path, host)
+
+
 class Client(object):
   def __init__(self, aws_access_key_id=None, aws_secret_access_key=None, aws_security_token=None, region=None,
                timeout=HTTP_SOCKET_TIMEOUT_S, host=None, proxy_address=None, proxy_port=None, proxy_user=None,
-               proxy_pass=None, calling_format=None, is_secure=True, expiration=None):
+               proxy_pass=None, calling_format=None, is_secure=True, expiration=None, ssl_cert_ca_verify=None):
     self._access_key_id = aws_access_key_id
     self._secret_access_key = aws_secret_access_key
     self._security_token = aws_security_token
@@ -112,6 +146,7 @@ class Client(object):
     self._proxy_pass = proxy_pass
     self._calling_format = aws_conf.DEFAULT_CALLING_FORMAT if calling_format is None else calling_format
     self._is_secure = is_secure
+    self._ssl_cert_ca_verify = ssl_cert_ca_verify
     self.expiration = expiration
 
     if not boto.config.has_section('Boto'):
@@ -126,19 +161,21 @@ class Client(object):
     credentials = credential_provider.get_credentials()
 
     if conf:
+      host = conf.HOST.get()
       return cls(
         aws_access_key_id=credentials.get('AccessKeyId'),
         aws_secret_access_key=credentials.get('SecretAccessKey'),
         aws_security_token=credentials.get('SessionToken'),
-        region=aws_conf.get_region(conf=conf),
-        host=conf.HOST.get(),
+        region=conf.REGION.get() if host else aws_conf.get_region(conf=conf),
+        host=host,
         proxy_address=conf.PROXY_ADDRESS.get(),
         proxy_port=conf.PROXY_PORT.get(),
         proxy_user=conf.PROXY_USER.get(),
         proxy_pass=conf.PROXY_PASS.get(),
         calling_format=conf.CALLING_FORMAT.get(),
         is_secure=conf.IS_SECURE.get(),
-        expiration=credentials.get('Expiration')
+        expiration=credentials.get('Expiration'),
+        ssl_cert_ca_verify=conf.SSL_CERT_CA_VERIFY.get()
       )
     else:
       return cls(
@@ -169,27 +206,37 @@ class Client(object):
       if self._proxy_pass is not None:
         kwargs.update({'proxy_pass': self._proxy_pass})
 
+    connection_cls = S3Connection
+    if self._is_secure and self._ssl_cert_ca_verify is not None:
+      connection_cls = S3ConnectionWithTLSVerification
+      kwargs['ssl_cert_ca_verify'] = self._ssl_cert_ca_verify
+
     # Attempt to create S3 connection based on configured credentials and host or region first, then fallback to IAM
     try:
       # Use V4 signature support by default
       os.environ['S3_USE_SIGV4'] = 'True'
       if self._host is not None:
-        kwargs.update({'host': self._host})
-        connection = boto.s3.connection.S3Connection(**kwargs)
+        endpoint = urlsplit('//' + self._host)
+        port = endpoint.port
+        kwargs['host'] = self._host
+        if port is not None:
+          kwargs.update(host=endpoint.hostname, port=port)
+        connection = connection_cls(**kwargs)
+        if port is not None and not endpoint.hostname.endswith(('.amazonaws.com', '.amazonaws.com.cn')):
+          connection.auth_region_name = self._region or aws_conf.AWS_ACCOUNT_REGION_DEFAULT
       elif self._region:
-        connection = boto.s3.connect_to_region(self._region, **kwargs)
+        connection = boto.s3.connect('s3', self._region, region_cls=boto.s3.S3RegionInfo, connection_cls=connection_cls, **kwargs)
       else:
-        kwargs.update({'host': 's3.amazonaws.com'})
-        connection = boto.s3.connection.S3Connection(**kwargs)
+        connection = connection_cls(host='s3.amazonaws.com', **kwargs)
     except Exception as e:
       LOG.exception(e)
       raise S3FileSystemException('Failed to construct S3 Connection, check configurations for aws.')
 
-    if connection is None:
+    if connection is None and connection_cls is S3Connection:
       # If no connection, attempt to fallback to IAM instance metadata
       connection = boto.connect_s3()
 
-      if connection is None:
-        raise S3FileSystemException('Can not construct S3 Connection for region %s' % self._region)
+    if connection is None:
+      raise S3FileSystemException('Can not construct S3 Connection for region %s' % self._region)
 
     return connection

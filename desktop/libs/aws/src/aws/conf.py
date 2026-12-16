@@ -252,6 +252,12 @@ AWS_ACCOUNTS = UnspecifiedConfigSection(
         default=True,
         type=coerce_bool
       ),
+      SSL_CERT_CA_VERIFY=Config(
+        key='ssl_cert_ca_verify',
+        default=None,
+        type=coerce_bool,
+        help=_('Verify the CA and hostname of this S3 endpoint over HTTPS.')
+      ),
       KEY_EXPIRY=Config(
         help=_(
           'The time in seconds before a delegate key is expired. Used when filebrowser/redirect'
