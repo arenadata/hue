@@ -69,6 +69,21 @@ def test_cleanup_mako_dirs_removes_only_dead_processes(tmp_path):
   assert fresh.exists()
 
 
+def test_cleanup_mako_dirs_removes_all_duplicates_for_dead_pid(tmp_path):
+  duplicates = [tmp_path / ('hue_mako_%d_duplicate%d' % (DEAD_PID, index)) for index in range(3)]
+  live = tmp_path / ('hue_mako_%d_live' % os.getpid())
+
+  for directory in duplicates + [live]:
+    _make_mako_dir(directory)
+    _touch_old(directory)
+
+  removed = temp_cleanup.cleanup_mako_dirs(str(tmp_path), ttl_hours=1)
+
+  assert sorted(removed) == sorted(str(directory) for directory in duplicates)
+  assert all(not directory.exists() for directory in duplicates)
+  assert live.exists()
+
+
 def test_cleanup_legacy_mako_dirs_only_with_signature(tmp_path):
   legacy_mako = tmp_path / 'tmpabc123'
   unrelated = tmp_path / 'tmpdef456'

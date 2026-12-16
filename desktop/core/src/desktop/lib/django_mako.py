@@ -20,7 +20,9 @@
 import os
 import atexit
 import shutil
+import logging
 import tempfile
+import threading
 
 import django.template
 from django.conf import settings
@@ -56,34 +58,64 @@ class DesktopLookup(TemplateCollection):
     self.loaders = {}
     self.module_dir = None
     self.desktop_template_dir = os.path.join(os.path.dirname(__file__), '../templates')
+    # RLock keeps loader construction reentrant if it ever triggers a template
+    # lookup from the same thread.
+    self._lock = threading.RLock()
 
-  def _get_loader(self, app):
-    if app in self.loaders:
-      return self.loaders[app]
+  def _get_module_dir(self):
+    module_dir = self.module_dir
+    if module_dir is not None:
+      return module_dir
 
     # Lazily find a temp dir for module_dir.
     # This laziness is important because at initialization time
     # we might still be running as root during desktop startup
     # and thus the temp dir would be owned as root, not the
     # unpriveleged user!
-    if self.module_dir is None:
-      self.module_dir = tempfile.mkdtemp(prefix='%s%d_' % (MAKO_DIR_PREFIX, os.getpid()))
-      atexit.register(shutil.rmtree, self.module_dir, ignore_errors=True)
+    created = None
+    with self._lock:
+      if self.module_dir is None:
+        module_dir = tempfile.mkdtemp(prefix='%s%d_' % (MAKO_DIR_PREFIX, os.getpid()))
+        atexit.register(shutil.rmtree, module_dir, ignore_errors=True)
+        self.module_dir = module_dir
+        created = module_dir
+      module_dir = self.module_dir
+
+    if created is not None:
+      # Resolve lazily: rungunicornserver calls basic_logging()/fileConfig with
+      # disable_existing_loggers=True after this module has been imported, which would disable
+      # a module-level logger.
+      logging.getLogger(__name__).info('Created Mako module directory %s', created)
+    return module_dir
+
+  def _get_loader(self, app):
+    loader = self.loaders.get(app)
+    if loader is not None:
+      return loader
+
+    # Import outside the lock: module import is idempotent and may take an
+    # arbitrary amount of time or acquire the interpreter import lock.
     app_module = __import__(app)
     app_dir = os.path.dirname(app_module.__file__)
     app_template_dir = os.path.join(app_dir, 'templates')
+    module_dir = self._get_module_dir()
 
-    loader = TemplateLookup(directories=[app_template_dir, self.desktop_template_dir],
-                            module_directory=os.path.join(self.module_dir, app),
-                            output_encoding=i18n.get_site_encoding(),
-                            input_encoding=i18n.get_site_encoding(),
-                            encoding_errors=ENCODING_ERRORS,
-                            default_filters=['unicode', 'escape'],
-                            imports=IMPORTS)
-    # TODO(philip): Make a django_aware default filter, that understands
-    # django safe strings.  See http://www.makotemplates.org/docs/filtering.html.
-    self.loaders[app] = loader
-    return loader
+    with self._lock:
+      loader = self.loaders.get(app)
+      if loader is not None:
+        return loader
+
+      loader = TemplateLookup(directories=[app_template_dir, self.desktop_template_dir],
+                              module_directory=os.path.join(module_dir, app),
+                              output_encoding=i18n.get_site_encoding(),
+                              input_encoding=i18n.get_site_encoding(),
+                              encoding_errors=ENCODING_ERRORS,
+                              default_filters=['unicode', 'escape'],
+                              imports=IMPORTS)
+      # TODO(philip): Make a django_aware default filter, that understands
+      # django safe strings.  See http://www.makotemplates.org/docs/filtering.html.
+      self.loaders[app] = loader
+      return loader
 
   def get_template(self, uri):
     app = apputil.get_current_app()
