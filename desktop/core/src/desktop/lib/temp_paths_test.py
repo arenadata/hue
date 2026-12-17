@@ -16,6 +16,8 @@
 # limitations under the License.
 
 import os
+import stat
+import tempfile
 
 import pytest
 
@@ -105,3 +107,134 @@ def test_symlinks_cannot_be_removed(tmp_path):
 
   assert not temp_paths.can_remove_tmp_path(str(link), root=str(tmp_path))
   assert target.exists()
+
+
+def test_resolve_archive_tempdir_returns_a_real_absolute_path(tmp_path):
+  archive = tmp_path / 'archive'
+  archive.mkdir()
+
+  assert temp_paths.resolve_archive_tempdir(str(archive)) == os.path.realpath(str(archive))
+
+
+@pytest.mark.parametrize(
+  'value',
+  [
+    '',
+    '   ',
+    None,
+    123,
+    'relative/archive',
+    './archive',
+    'archive%spath' % temp_paths.NUL_CHARACTER,
+    ' /tmp/archive',
+    '/tmp/archive ',
+  ],
+)
+def test_resolve_archive_tempdir_rejects_invalid_values(value):
+  with pytest.raises(ValueError):
+    temp_paths.resolve_archive_tempdir(value)
+
+
+def test_validate_archive_tempdir_accepts_a_writable_directory(tmp_path):
+  result = temp_paths.validate_archive_tempdir(str(tmp_path))
+
+  assert result.valid
+  assert result.path == os.path.realpath(str(tmp_path))
+  assert result.exists
+  assert result.is_dir
+  assert result.is_writable
+  assert result.errors == []
+
+
+def test_validate_archive_tempdir_reports_a_missing_directory(tmp_path):
+  missing = tmp_path / 'missing'
+
+  result = temp_paths.validate_archive_tempdir(str(missing))
+
+  assert not result.valid
+  assert result.path == os.path.realpath(str(missing))
+  assert not result.exists
+  assert not result.is_dir
+  assert 'does not exist' in '; '.join(result.errors)
+
+
+def test_validate_archive_tempdir_creates_a_missing_directory_on_request(tmp_path):
+  missing = tmp_path / 'missing'
+
+  result = temp_paths.validate_archive_tempdir(str(missing), create=True)
+
+  assert result.valid
+  assert result.exists
+  assert result.is_dir
+  assert missing.is_dir()
+  assert stat.S_IMODE(os.stat(missing).st_mode) & (stat.S_IRWXG | stat.S_IRWXO) == 0
+
+
+def test_validate_archive_tempdir_reports_a_regular_file(tmp_path):
+  upload = tmp_path / 'upload'
+  upload.write_text('data\n')
+
+  result = temp_paths.validate_archive_tempdir(str(upload))
+
+  assert not result.valid
+  assert result.exists
+  assert not result.is_dir
+  assert 'not a directory' in '; '.join(result.errors)
+
+
+def test_validate_archive_tempdir_create_does_not_replace_a_file(tmp_path):
+  upload = tmp_path / 'upload'
+  upload.write_text('data\n')
+
+  result = temp_paths.validate_archive_tempdir(str(upload), create=True)
+
+  assert not result.valid
+  assert upload.read_text() == 'data\n'
+  assert 'not a directory' in '; '.join(result.errors)
+
+
+def test_validate_archive_tempdir_reports_create_failure(tmp_path, monkeypatch):
+  missing = tmp_path / 'missing'
+
+  def failing_makedirs(*args, **kwargs):
+    raise OSError('read-only parent')
+
+  monkeypatch.setattr(temp_paths.os, 'makedirs', failing_makedirs)
+
+  result = temp_paths.validate_archive_tempdir(str(missing), create=True)
+
+  assert not result.valid
+  assert 'cannot create archive_upload_tempdir' in '; '.join(result.errors)
+
+
+def test_validate_archive_tempdir_rejects_the_system_tempdir():
+  result = temp_paths.validate_archive_tempdir(tempfile.gettempdir())
+
+  assert not result.valid
+  assert 'system temporary directory' in '; '.join(result.errors)
+
+
+def test_validate_archive_tempdir_rejects_the_filesystem_root():
+  result = temp_paths.validate_archive_tempdir(os.path.sep)
+
+  assert not result.valid
+  assert 'system temporary directory' in '; '.join(result.errors)
+
+
+def test_validate_archive_tempdir_reports_a_non_writable_directory(tmp_path, monkeypatch):
+  monkeypatch.setattr(temp_paths.os, 'access', lambda path, mode: False)
+
+  result = temp_paths.validate_archive_tempdir(str(tmp_path))
+
+  assert not result.valid
+  assert not result.is_writable
+  assert 'not writable' in '; '.join(result.errors)
+
+
+@pytest.mark.parametrize('value', ['', 'relative/archive', None, 123])
+def test_validate_archive_tempdir_reports_invalid_values(value):
+  result = temp_paths.validate_archive_tempdir(value)
+
+  assert not result.valid
+  assert result.path is None
+  assert result.errors

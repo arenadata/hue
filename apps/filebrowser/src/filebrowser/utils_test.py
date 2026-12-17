@@ -27,7 +27,9 @@ from filebrowser.utils import (
   cleanup_upload_chunks,
   cleanup_upload_part,
   generate_chunks,
+  get_archive_upload_tempdir,
   get_expected_chunk_part_size,
+  get_upload_part_path,
   get_upload_part_paths,
   get_upload_part_size,
   validate_chunk_destination,
@@ -112,6 +114,29 @@ def archive_dir(tmp_path):
     yield tmp_path
   finally:
     reset()
+
+
+def test_get_archive_upload_tempdir_rejects_invalid_config():
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing('relative/archive')
+  try:
+    with pytest.raises(ValueError, match='archive_upload_tempdir'):
+      get_archive_upload_tempdir()
+    with pytest.raises(ValueError, match='archive_upload_tempdir'):
+      get_upload_part_path(str(uuid.uuid4()), 0)
+  finally:
+    reset()
+
+
+def test_get_archive_upload_tempdir_creates_a_valid_missing_path(tmp_path):
+  missing = tmp_path / 'missing'
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(missing))
+  try:
+    resolved = get_archive_upload_tempdir(create=True)
+  finally:
+    reset()
+
+  assert resolved == os.path.realpath(str(missing))
+  assert missing.is_dir()
 
 
 @pytest.mark.parametrize(

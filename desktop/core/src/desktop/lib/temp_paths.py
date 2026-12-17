@@ -17,6 +17,12 @@
 
 import os
 import tempfile
+from dataclasses import dataclass, field
+
+ARCHIVE_UPLOAD_TEMPDIR_KEY = 'archive_upload_tempdir'
+ARCHIVE_TEMPDIR_MODE = 0o700
+ARCHIVE_TEMPDIR_ACCESS = os.R_OK | os.W_OK | os.X_OK
+NUL_CHARACTER = '\x00'
 
 MAKO_DIR_PREFIX = 'hue_mako_'
 VAULT_DIR_PREFIX = 'hue_vault_'
@@ -42,6 +48,75 @@ PROTECTED_TMP_PREFIXES = (
   INDEXER_STAGING_PREFIX,
   ARCHIVE_TEMP_PREFIX,
 )
+
+
+@dataclass
+class ArchiveTempdirValidation:
+  path: str = None
+  exists: bool = False
+  is_dir: bool = False
+  is_writable: bool = False
+  errors: list = field(default_factory=list)
+
+  @property
+  def valid(self):
+    return not self.errors
+
+
+def is_system_tempdir(directory):
+  try:
+    real_directory = os.path.realpath(directory)
+    return real_directory in (os.path.realpath(tempfile.gettempdir()), os.path.realpath(os.path.sep))
+  except OSError:
+    return True
+
+
+def resolve_archive_tempdir(value):
+  if not isinstance(value, str) or not value.strip():
+    raise ValueError('%s is not configured' % ARCHIVE_UPLOAD_TEMPDIR_KEY)
+  if value != value.strip():
+    raise ValueError('%s must not have leading or trailing whitespace' % ARCHIVE_UPLOAD_TEMPDIR_KEY)
+  if NUL_CHARACTER in value:
+    raise ValueError('%s contains an invalid NUL byte' % ARCHIVE_UPLOAD_TEMPDIR_KEY)
+  if not os.path.isabs(value):
+    raise ValueError('%s must be an absolute path: %s' % (ARCHIVE_UPLOAD_TEMPDIR_KEY, value))
+  return os.path.realpath(value)
+
+
+def validate_archive_tempdir(path, create=False):
+  result = ArchiveTempdirValidation()
+  try:
+    result.path = resolve_archive_tempdir(path)
+  except ValueError as error:
+    result.errors.append(str(error))
+    return result
+
+  if create and not os.path.exists(result.path):
+    try:
+      os.makedirs(result.path, mode=ARCHIVE_TEMPDIR_MODE, exist_ok=True)
+    except OSError as error:
+      result.errors.append(
+        'cannot create %s %s: %s' % (ARCHIVE_UPLOAD_TEMPDIR_KEY, result.path, error)
+      )
+      return result
+
+  result.exists = os.path.exists(result.path)
+  result.is_dir = os.path.isdir(result.path)
+
+  if not result.exists:
+    result.errors.append('%s does not exist: %s' % (ARCHIVE_UPLOAD_TEMPDIR_KEY, result.path))
+  elif not result.is_dir:
+    result.errors.append('%s is not a directory: %s' % (ARCHIVE_UPLOAD_TEMPDIR_KEY, result.path))
+  else:
+    result.is_writable = os.access(result.path, ARCHIVE_TEMPDIR_ACCESS)
+    if not result.is_writable:
+      result.errors.append('%s is not writable or accessible: %s' % (ARCHIVE_UPLOAD_TEMPDIR_KEY, result.path))
+    if is_system_tempdir(result.path):
+      result.errors.append(
+        '%s must not be the system temporary directory: %s' % (ARCHIVE_UPLOAD_TEMPDIR_KEY, result.path)
+      )
+
+  return result
 
 
 def is_protected_tmp_path(path, root=None):

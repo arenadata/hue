@@ -23,7 +23,9 @@ from io import BytesIO
 import pytest
 from django.test import TestCase
 
+from desktop.lib.exceptions_renderable import PopupException
 from desktop.lib.temp_paths import ARCHIVE_TEMP_PREFIX
+from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
 from filebrowser.lib.archives import IllegalPathException
 
 from . import archives
@@ -111,6 +113,35 @@ class ArchiveTest(TestCase):
 
     assert os.path.isfile(directory + '/test.txt')
     assert os.path.getsize(directory + '/test.txt') == 4
+
+
+def _zip_buffer():
+  buffer = BytesIO()
+  with zipfile.ZipFile(buffer, 'w') as archive_file:
+    archive_file.writestr('test.txt', 'test')
+  buffer.seek(0)
+  return buffer
+
+
+def test_invalid_archive_tempdir_does_not_fall_back_to_system_temp():
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing('relative/archive')
+  try:
+    with pytest.raises(PopupException, match='archive_upload_tempdir'):
+      archives.archive_factory(_zip_buffer(), 'zip').extract()
+  finally:
+    reset()
+
+
+def test_missing_archive_tempdir_is_created_for_extraction(tmp_path):
+  missing = tmp_path / 'missing'
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(missing))
+  try:
+    directory = archives.archive_factory(_zip_buffer(), 'zip').extract()
+  finally:
+    reset()
+
+  assert os.path.dirname(directory) == os.path.realpath(str(missing))
+  assert os.path.isfile(os.path.join(directory, 'test.txt'))
 
 
 if __name__ == "__main__":

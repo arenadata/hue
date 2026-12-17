@@ -31,13 +31,16 @@ from past.builtins import basestring
 
 from desktop.lib.exceptions_renderable import PopupException
 from desktop.lib.temp_paths import ARCHIVE_TEMP_PREFIX
-from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
+from filebrowser.utils import get_archive_upload_tempdir
 
 __all__ = ['archive_factory']
 
 
 def _archive_tempdir():
-  return ARCHIVE_UPLOAD_TEMPDIR.get() or None
+  try:
+    return get_archive_upload_tempdir(create=True)
+  except ValueError as error:
+    raise PopupException(_('Invalid archive_upload_tempdir configuration: %s') % error)
 
 
 def _make_temp_dir():

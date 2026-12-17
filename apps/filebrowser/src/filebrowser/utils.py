@@ -24,6 +24,7 @@ import redis
 
 from desktop.conf import TASK_SERVER_V2
 from desktop.lib.django_util import JsonResponse
+from desktop.lib.temp_paths import ARCHIVE_UPLOAD_TEMPDIR_KEY, NUL_CHARACTER, validate_archive_tempdir
 from desktop.lib.upload_lifecycle import is_safe_upload_id
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
 
@@ -33,6 +34,7 @@ LOG = logging.getLogger()
 DEFAULT_WRITE_SIZE = 1024 * 1024 * 128
 
 CHUNK_DESTINATION_SCHEMES = ('hdfs', 's3a', 'abfs', 'ofs', 'local')
+INVALID_ARCHIVE_TEMPDIR_MESSAGE = 'Invalid %s configuration' % ARCHIVE_UPLOAD_TEMPDIR_KEY
 
 
 class UploadPartError(Exception):
@@ -46,7 +48,7 @@ def validate_chunk_destination(destination):
   destination = destination.strip()
   if not destination:
     raise ValueError('Invalid upload destination')
-  if '\x00' in destination or '\\' in destination:
+  if NUL_CHARACTER in destination or '\\' in destination:
     raise ValueError('Invalid upload destination')
   if destination.startswith('/'):
     return destination
@@ -85,10 +87,17 @@ def validate_total_parts(totalparts):
   return totalparts
 
 
+def get_archive_upload_tempdir(create=False):
+  validation = validate_archive_tempdir(ARCHIVE_UPLOAD_TEMPDIR.get(), create=create)
+  if not validation.valid:
+    raise ValueError('%s: %s' % (INVALID_ARCHIVE_TEMPDIR_MESSAGE, '; '.join(validation.errors)))
+  return validation.path
+
+
 def get_upload_part_paths(upload_id, totalparts):
   upload_id = validate_upload_id(upload_id)
   totalparts = validate_total_parts(totalparts)
-  directory = ARCHIVE_UPLOAD_TEMPDIR.get()
+  directory = get_archive_upload_tempdir()
   return [os.path.join(directory, f'{upload_id}_{index}') for index in range(totalparts)]
 
 
@@ -96,7 +105,7 @@ def get_upload_part_path(upload_id, part_index):
   upload_id = validate_upload_id(upload_id)
   if not isinstance(part_index, int) or isinstance(part_index, bool) or part_index < 0:
     raise ValueError('Invalid upload part index')
-  return os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{upload_id}_{part_index}')
+  return os.path.join(get_archive_upload_tempdir(), f'{upload_id}_{part_index}')
 
 
 def get_upload_part_size(upload_id, totalparts, part_index):

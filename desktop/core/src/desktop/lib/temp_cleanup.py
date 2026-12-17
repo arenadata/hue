@@ -28,12 +28,15 @@ from collections import defaultdict
 from desktop.conf import TEMP_CLEANUP
 from desktop.lib.temp_paths import (
   ARCHIVE_TEMP_PREFIX,
+  ARCHIVE_UPLOAD_TEMPDIR_KEY,
   INDEXER_CONFIG_DIR_PREFIX,
   INDEXER_STAGING_PREFIX,
   LEGACY_TMP_PREFIX,
   MAKO_DIR_PREFIX,
   TEMP_CLEANUP_LOCK_NAME,
   VAULT_DIR_PREFIX,
+  is_system_tempdir,
+  validate_archive_tempdir,
 )
 
 try:
@@ -44,6 +47,10 @@ except ImportError:
 LOG = logging.getLogger(__name__)
 
 LOCK_FILE_NAME = TEMP_CLEANUP_LOCK_NAME
+ARCHIVE_STATUS_CLEANED = 'cleaned'
+ARCHIVE_STATUS_SKIPPED = 'skipped'
+ARCHIVE_STATUS_DISABLED = 'disabled'
+TEMP_CLEANUP_LOCK_MODE = 0o600
 SERVER_COMMANDS = ('runserver', 'rungunicornserver', 'runcpserver')
 DJANGO_UPLOAD_PATTERN = re.compile(r'^tmp.*\.upload(?:\..+)?\Z')
 INDEXER_STAGING_PATTERN = re.compile(
@@ -229,11 +236,7 @@ def cleanup_vault_dirs(root=None, ttl_hours=None, dry_run=False, clean_legacy=Fa
 
 
 def _is_system_tempdir(directory):
-  try:
-    real_directory = os.path.realpath(directory)
-    return real_directory in (os.path.realpath(tempfile.gettempdir()), os.path.realpath(os.path.sep))
-  except OSError:
-    return True
+  return is_system_tempdir(directory)
 
 
 def cleanup_archive_tempdir(directory, ttl_hours=None, dry_run=False, clean_legacy=False, clean_malformed_chunks=False):
@@ -405,6 +408,28 @@ def _get_archive_tempdir():
     return None
 
 
+def log_archive_tempdir_configuration(create=False):
+  configured = _get_archive_tempdir()
+  validation = validate_archive_tempdir(configured, create=create)
+  LOG.info(
+    'Archive upload tempdir: configured=%r resolved=%s TMPDIR=%s',
+    configured,
+    validation.path or '<unset>',
+    tempfile.gettempdir(),
+  )
+  if not validation.valid:
+    missing_only = all('does not exist' in error for error in validation.errors)
+    if missing_only:
+      LOG.warning('Archive upload tempdir will be created on first upload: %s', validation.path)
+    else:
+      LOG.error(
+        'Invalid filebrowser.archive_upload_tempdir %r: %s',
+        configured,
+        '; '.join(validation.errors),
+      )
+  return validation
+
+
 def run_cleanup(
   ttl_hours=None,
   dry_run=None,
@@ -434,6 +459,36 @@ def run_cleanup(
     if clean_malformed_chunk_files is None else clean_malformed_chunk_files
   )
 
+  archive_enabled = TEMP_CLEANUP.CLEAN_ARCHIVE_TEMPDIR.get()
+  archive_validation = validate_archive_tempdir(_get_archive_tempdir()) if archive_enabled else None
+  archive_errors = []
+  if archive_enabled and archive_validation.valid:
+    if _is_system_tempdir(archive_validation.path):
+      archive_errors = [
+        '%s must not be the system temporary directory: %s'
+        % (ARCHIVE_UPLOAD_TEMPDIR_KEY, archive_validation.path)
+      ]
+      LOG.warning('Skipping archive tempdir cleanup: %s', '; '.join(archive_errors))
+      archive_items = []
+      archive_status = ARCHIVE_STATUS_SKIPPED
+    else:
+      archive_items = cleanup_archive_tempdir(
+        archive_validation.path,
+        ttl_hours=ttl_hours,
+        dry_run=dry_run,
+        clean_legacy=clean_legacy_archive,
+        clean_malformed_chunks=clean_malformed_chunk_files,
+      )
+      archive_status = ARCHIVE_STATUS_CLEANED
+  elif archive_enabled:
+    archive_errors = list(archive_validation.errors)
+    LOG.warning('Skipping archive tempdir cleanup: %s', '; '.join(archive_errors))
+    archive_items = []
+    archive_status = ARCHIVE_STATUS_SKIPPED
+  else:
+    archive_items = []
+    archive_status = ARCHIVE_STATUS_DISABLED
+
   result = {
     'mako': cleanup_mako_dirs(
       ttl_hours=ttl_hours,
@@ -447,16 +502,7 @@ def run_cleanup(
       clean_legacy=clean_legacy,
       clean_legacy_vault=clean_legacy_vault,
     ),
-    'archive': (
-      cleanup_archive_tempdir(
-        _get_archive_tempdir(),
-        ttl_hours=ttl_hours,
-        dry_run=dry_run,
-        clean_legacy=clean_legacy_archive,
-        clean_malformed_chunks=clean_malformed_chunk_files,
-      )
-      if TEMP_CLEANUP.CLEAN_ARCHIVE_TEMPDIR.get() else []
-    ),
+    'archive': archive_items,
     'django_uploads': (
       cleanup_django_uploads(ttl_hours=ttl_hours, dry_run=dry_run)
       if TEMP_CLEANUP.CLEAN_DJANGO_UPLOADS.get() else []
@@ -473,12 +519,16 @@ def run_cleanup(
       cleanup_legacy_indexer_config_dirs(ttl_hours=ttl_hours, dry_run=dry_run)
       if clean_legacy_indexer_config else []
     ),
+    'archive_status': archive_status,
+    'archive_tempdir': archive_validation.path if archive_validation else None,
+    'archive_errors': archive_errors,
   }
+  item_keys = ('mako', 'vault', 'archive', 'django_uploads', 'indexer_staging', 'indexer_config', 'legacy_indexer_config')
   LOG.info(
     'Hue temporary cleanup removed %d item(s): mako=%d vault=%d archive=%d '
     'django_uploads=%d indexer_staging=%d indexer_config=%d legacy_indexer_config=%d '
-    '(ttl_hours=%s, dry_run=%s)',
-    sum(len(items) for items in result.values()),
+    '(ttl_hours=%s, dry_run=%s, archive_status=%s, archive_tempdir=%s)',
+    sum(len(result[key]) for key in item_keys),
     len(result['mako']),
     len(result['vault']),
     len(result['archive']),
@@ -488,6 +538,8 @@ def run_cleanup(
     len(result['legacy_indexer_config']),
     ttl_hours,
     dry_run,
+    result['archive_status'],
+    result['archive_tempdir'],
   )
   return result
 
@@ -496,7 +548,9 @@ def _acquire_lock(lock_path):
   if fcntl is None:
     return -1
   try:
-    file_descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    file_descriptor = os.open(
+      lock_path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), TEMP_CLEANUP_LOCK_MODE
+    )
   except OSError as error:
     LOG.warning('Cannot open Hue temporary cleanup lock %s: %s', lock_path, error)
     return None

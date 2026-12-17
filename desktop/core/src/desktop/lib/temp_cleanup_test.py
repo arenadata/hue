@@ -17,6 +17,7 @@
 
 import os
 import time
+import logging
 import threading
 import subprocess
 from io import StringIO
@@ -27,6 +28,7 @@ from django.core.management import call_command
 from desktop.conf import TEMP_CLEANUP
 from desktop.lib import temp_cleanup
 from desktop.lib.temp_paths import ARCHIVE_TEMP_PREFIX
+from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
 
 DEAD_PID = 4000000
 
@@ -41,6 +43,18 @@ def _write_newline_file(path):
     path.write_text('data\n')
   except OSError:
     pytest.skip('newline filenames are unavailable on this platform')
+
+
+def _stub_non_archive_cleaners(monkeypatch):
+  for name in (
+    'cleanup_mako_dirs',
+    'cleanup_vault_dirs',
+    'cleanup_django_uploads',
+    'cleanup_indexer_staging',
+    'cleanup_indexer_config_dirs',
+    'cleanup_legacy_indexer_config_dirs',
+  ):
+    monkeypatch.setattr(temp_cleanup, name, lambda **kwargs: [])
 
 
 def _make_mako_dir(path, with_data=False):
@@ -540,6 +554,9 @@ def test_cleanup_legacy_indexer_config_dirs_by_signature(tmp_path):
 def test_run_cleanup_includes_new_categories(monkeypatch, tmp_path):
   calls = {}
   archive_calls = []
+  archive = tmp_path / 'archive'
+  archive.mkdir()
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(archive))
 
   monkeypatch.setattr(temp_cleanup, 'cleanup_mako_dirs', lambda **kwargs: calls.setdefault('mako', []))
   monkeypatch.setattr(temp_cleanup, 'cleanup_vault_dirs', lambda **kwargs: calls.setdefault('vault', []))
@@ -553,14 +570,17 @@ def test_run_cleanup_includes_new_categories(monkeypatch, tmp_path):
   monkeypatch.setattr(temp_cleanup, 'cleanup_indexer_config_dirs', lambda **kwargs: calls.setdefault('indexer_config', []))
   monkeypatch.setattr(temp_cleanup, 'cleanup_legacy_indexer_config_dirs', lambda **kwargs: calls.setdefault('legacy_indexer_config', []))
 
-  result = temp_cleanup.run_cleanup(
-    ttl_hours=1,
-    dry_run=False,
-    clean_legacy=False,
-    clean_legacy_indexer_config=True,
-    clean_legacy_archive=True,
-    clean_malformed_chunk_files=True,
-  )
+  try:
+    result = temp_cleanup.run_cleanup(
+      ttl_hours=1,
+      dry_run=False,
+      clean_legacy=False,
+      clean_legacy_indexer_config=True,
+      clean_legacy_archive=True,
+      clean_malformed_chunk_files=True,
+    )
+  finally:
+    reset()
 
   assert set(result) == {
     'mako',
@@ -570,8 +590,21 @@ def test_run_cleanup_includes_new_categories(monkeypatch, tmp_path):
     'indexer_staging',
     'indexer_config',
     'legacy_indexer_config',
+    'archive_status',
+    'archive_tempdir',
+    'archive_errors',
   }
-  assert set(calls) == set(result)
+  assert set(calls) == {
+    'mako',
+    'vault',
+    'archive',
+    'django_uploads',
+    'indexer_staging',
+    'indexer_config',
+    'legacy_indexer_config',
+  }
+  assert result['archive_status'] == temp_cleanup.ARCHIVE_STATUS_CLEANED
+  assert result['archive_tempdir'] == os.path.realpath(str(archive))
   assert archive_calls[0]['clean_legacy'] is True
   assert archive_calls[0]['clean_malformed_chunks'] is True
 
@@ -850,7 +883,230 @@ def test_run_cleanup_skips_archive_category_when_disabled(monkeypatch):
     disabled()
 
   assert result['archive'] == []
+  assert result['archive_status'] == temp_cleanup.ARCHIVE_STATUS_DISABLED
+  assert result['archive_tempdir'] is None
+  assert result['archive_errors'] == []
   assert calls == []
+
+
+def _fake_cleanup_result(**overrides):
+  result = {
+    'mako': [],
+    'vault': [],
+    'archive': [],
+    'django_uploads': [],
+    'indexer_staging': [],
+    'indexer_config': [],
+    'legacy_indexer_config': [],
+    'archive_status': temp_cleanup.ARCHIVE_STATUS_CLEANED,
+    'archive_tempdir': '/tmp/archive',
+    'archive_errors': [],
+  }
+  result.update(overrides)
+  return result
+
+
+def test_run_cleanup_skips_invalid_archive_tempdir(monkeypatch):
+  _stub_non_archive_cleaners(monkeypatch)
+  calls = []
+  monkeypatch.setattr(temp_cleanup, 'cleanup_archive_tempdir', lambda *args, **kwargs: calls.append((args, kwargs)) or [])
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing('relative/archive')
+  try:
+    result = temp_cleanup.run_cleanup(ttl_hours=1, dry_run=False)
+  finally:
+    reset()
+
+  assert result['archive'] == []
+  assert result['archive_status'] == temp_cleanup.ARCHIVE_STATUS_SKIPPED
+  assert result['archive_tempdir'] is None
+  assert result['archive_errors']
+  assert calls == []
+
+
+def test_run_cleanup_skips_system_tempdir(monkeypatch, tmp_path):
+  _stub_non_archive_cleaners(monkeypatch)
+  calls = []
+  monkeypatch.setattr(temp_cleanup, 'cleanup_archive_tempdir', lambda *args, **kwargs: calls.append((args, kwargs)) or [])
+  monkeypatch.setattr(temp_cleanup, '_is_system_tempdir', lambda path: True)
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(tmp_path))
+  try:
+    result = temp_cleanup.run_cleanup(ttl_hours=1, dry_run=False)
+  finally:
+    reset()
+
+  assert result['archive'] == []
+  assert result['archive_status'] == temp_cleanup.ARCHIVE_STATUS_SKIPPED
+  assert result['archive_errors'] == ['archive_upload_tempdir must not be the system temporary directory: %s' % result['archive_tempdir']]
+  assert calls == []
+
+
+def test_run_cleanup_cleans_valid_archive_tempdir(monkeypatch, tmp_path):
+  _stub_non_archive_cleaners(monkeypatch)
+  archive = tmp_path / 'archive'
+  archive.mkdir()
+  old = archive / (ARCHIVE_TEMP_PREFIX + 'old')
+  old.write_text('data\n')
+  _touch_old(old)
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(archive))
+  try:
+    result = temp_cleanup.run_cleanup(ttl_hours=1, dry_run=False)
+  finally:
+    reset()
+
+  assert result['archive_status'] == temp_cleanup.ARCHIVE_STATUS_CLEANED
+  assert result['archive_tempdir'] == os.path.realpath(str(archive))
+  assert str(old) in result['archive']
+  assert not old.exists()
+
+
+def test_run_cleanup_dry_run_reports_archive_path_and_count(monkeypatch, tmp_path):
+  _stub_non_archive_cleaners(monkeypatch)
+  archive = tmp_path / 'archive'
+  archive.mkdir()
+  old = archive / (ARCHIVE_TEMP_PREFIX + 'old')
+  old.write_text('data\n')
+  _touch_old(old)
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(archive))
+  try:
+    result = temp_cleanup.run_cleanup(ttl_hours=1, dry_run=True)
+  finally:
+    reset()
+
+  assert result['archive_status'] == temp_cleanup.ARCHIVE_STATUS_CLEANED
+  assert result['archive_tempdir'] == os.path.realpath(str(archive))
+  assert result['archive'] == [str(old)]
+  assert old.exists()
+
+
+def test_run_cleanup_does_not_touch_a_foreign_archive_tempdir(monkeypatch, tmp_path):
+  _stub_non_archive_cleaners(monkeypatch)
+  configured = tmp_path / 'configured'
+  foreign = tmp_path / 'foreign'
+  configured.mkdir()
+  foreign.mkdir()
+  configured_old = configured / (ARCHIVE_TEMP_PREFIX + 'configured')
+  foreign_old = foreign / (ARCHIVE_TEMP_PREFIX + 'foreign')
+  configured_old.write_text('data\n')
+  foreign_old.write_text('data\n')
+  _touch_old(configured_old)
+  _touch_old(foreign_old)
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(configured))
+  try:
+    result = temp_cleanup.run_cleanup(ttl_hours=1, dry_run=False)
+  finally:
+    reset()
+
+  assert result['archive_tempdir'] == os.path.realpath(str(configured))
+  assert not configured_old.exists()
+  assert foreign_old.exists()
+
+
+def test_log_archive_tempdir_configuration_logs_effective_paths(tmp_path, monkeypatch, caplog):
+  logger = logging.getLogger(temp_cleanup.__name__)
+  monkeypatch.setattr(logger, 'disabled', False)
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(tmp_path))
+  monkeypatch.setattr(temp_cleanup.tempfile, 'gettempdir', lambda: '/tmp/task7')
+  try:
+    with caplog.at_level(logging.INFO, logger=temp_cleanup.__name__):
+      result = temp_cleanup.log_archive_tempdir_configuration()
+  finally:
+    reset()
+
+  messages = [record.getMessage() for record in caplog.records if record.name == temp_cleanup.__name__]
+  assert result.valid
+  assert any('configured=' in message and 'TMPDIR=/tmp/task7' in message for message in messages)
+
+
+def test_log_archive_tempdir_configuration_warns_for_missing_path(tmp_path, monkeypatch, caplog):
+  logger = logging.getLogger(temp_cleanup.__name__)
+  monkeypatch.setattr(logger, 'disabled', False)
+  missing = tmp_path / 'missing'
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(missing))
+  try:
+    with caplog.at_level(logging.WARNING, logger=temp_cleanup.__name__):
+      validation = temp_cleanup.log_archive_tempdir_configuration()
+  finally:
+    reset()
+
+  messages = [record.getMessage() for record in caplog.records if record.name == temp_cleanup.__name__]
+  assert not validation.valid
+  assert any('will be created on first upload' in message for message in messages)
+  assert not any('Invalid filebrowser.archive_upload_tempdir' in message for message in messages)
+
+
+def test_log_archive_tempdir_configuration_creates_missing_on_request(tmp_path):
+  missing = tmp_path / 'missing'
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(missing))
+  try:
+    validation = temp_cleanup.log_archive_tempdir_configuration(create=True)
+  finally:
+    reset()
+
+  assert validation.valid
+  assert missing.is_dir()
+
+
+def test_log_archive_tempdir_configuration_logs_invalid_path(monkeypatch, caplog):
+  logger = logging.getLogger(temp_cleanup.__name__)
+  monkeypatch.setattr(logger, 'disabled', False)
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing('relative/archive')
+  try:
+    with caplog.at_level(logging.ERROR, logger=temp_cleanup.__name__):
+      result = temp_cleanup.log_archive_tempdir_configuration()
+  finally:
+    reset()
+
+  messages = [record.getMessage() for record in caplog.records if record.name == temp_cleanup.__name__]
+  assert not result.valid
+  assert any('Invalid filebrowser.archive_upload_tempdir' in message for message in messages)
+
+
+def test_command_reports_skipped_archive_tempdir(monkeypatch):
+  from desktop.management.commands import temp_cleanup as temp_cleanup_command
+
+  calls = []
+  monkeypatch.setattr(temp_cleanup_command, 'log_archive_tempdir_configuration', lambda: calls.append(True))
+  monkeypatch.setattr(
+    temp_cleanup_command,
+    'run_cleanup_locked',
+    lambda **kwargs: _fake_cleanup_result(
+      archive_status=temp_cleanup.ARCHIVE_STATUS_SKIPPED,
+      archive_tempdir=None,
+      archive_errors=['archive_upload_tempdir must be an absolute path'],
+    ),
+  )
+  enabled = TEMP_CLEANUP.ENABLED.set_for_testing(True)
+  try:
+    output = StringIO()
+    call_command('temp_cleanup', stdout=output)
+  finally:
+    enabled()
+
+  text = output.getvalue()
+  assert calls == [True]
+  assert 'archive=skipped' in text
+  assert 'archive_upload_tempdir must be an absolute path' in text
+
+
+def test_command_dry_run_reports_archive_path_and_count(monkeypatch):
+  from desktop.management.commands import temp_cleanup as temp_cleanup_command
+
+  monkeypatch.setattr(temp_cleanup_command, 'log_archive_tempdir_configuration', lambda: None)
+  monkeypatch.setattr(
+    temp_cleanup_command,
+    'run_cleanup_locked',
+    lambda **kwargs: _fake_cleanup_result(archive=['a', 'b'], archive_tempdir='/tmp/archive'),
+  )
+  enabled = TEMP_CLEANUP.ENABLED.set_for_testing(True)
+  try:
+    output = StringIO()
+    call_command('temp_cleanup', '--dry-run', stdout=output)
+  finally:
+    enabled()
+
+  text = output.getvalue()
+  assert 'archive_tempdir=/tmp/archive' in text
+  assert 'archive=2' in text
 
 
 def test_dry_run_does_not_delete_new_categories(tmp_path):
@@ -878,6 +1134,32 @@ def test_loop_command_exits_when_disabled():
     assert 'disabled' in output.getvalue().lower()
   finally:
     enabled()
+
+
+def test_desktop_ready_logs_archive_tempdir_for_server_processes(monkeypatch):
+  from desktop.apps import DesktopConfig
+
+  calls = []
+  monkeypatch.setattr(temp_cleanup, 'is_server_process', lambda: True)
+  monkeypatch.setattr(temp_cleanup, 'log_archive_tempdir_configuration', lambda **kwargs: calls.append(kwargs))
+  monkeypatch.setattr(temp_cleanup, 'start_if_server_process', lambda: None)
+
+  DesktopConfig.ready(None)
+
+  assert calls == [{}]
+
+
+def test_desktop_ready_skips_archive_log_for_non_server_processes(monkeypatch):
+  from desktop.apps import DesktopConfig
+
+  calls = []
+  monkeypatch.setattr(temp_cleanup, 'is_server_process', lambda: False)
+  monkeypatch.setattr(temp_cleanup, 'log_archive_tempdir_configuration', lambda: calls.append(True))
+  monkeypatch.setattr(temp_cleanup, 'start_if_server_process', lambda: None)
+
+  DesktopConfig.ready(None)
+
+  assert calls == []
 
 
 def test_zombie_process_is_not_alive():

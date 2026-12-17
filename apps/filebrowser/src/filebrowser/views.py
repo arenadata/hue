@@ -74,7 +74,6 @@ from desktop.lib.upload_lifecycle import is_safe_upload_id
 from desktop.lib.view_util import is_ajax
 from desktop.views import serve_403_error
 from filebrowser.conf import (
-  ARCHIVE_UPLOAD_TEMPDIR,
   ENABLE_EXTRACT_UPLOADED_ARCHIVE,
   FILE_DOWNLOAD_CACHE_CONTROL,
   MAX_SNAPPY_DECOMPRESSION_SIZE,
@@ -102,9 +101,11 @@ from filebrowser.lib import xxd
 from filebrowser.lib.archives import archive_factory
 from filebrowser.lib.rwx import filetype, rwx
 from filebrowser.utils import (
+  INVALID_ARCHIVE_TEMPDIR_MESSAGE,
   UploadPartError,
   cleanup_upload_chunks,
   cleanup_upload_part,
+  get_archive_upload_tempdir,
   get_expected_chunk_part_size,
   validate_chunk_destination,
   validate_chunk_filename,
@@ -154,9 +155,6 @@ UPLOAD_CLASSES = {
     'hdfs': HDFSFineUploaderChunkedUpload,
     'local': LocalFineUploaderChunkedUpload,
 }
-
-if hasattr(ARCHIVE_UPLOAD_TEMPDIR, 'get') and not os.path.exists(ARCHIVE_UPLOAD_TEMPDIR.get()):
-  os.makedirs(ARCHIVE_UPLOAD_TEMPDIR.get(), exist_ok=True)
 
 logger = logging.getLogger()
 
@@ -1591,6 +1589,12 @@ def upload_chunks(request):
       return JsonResponse({'success': False, 'error': 'Invalid chunk size'}, status=400)
 
     try:
+      get_archive_upload_tempdir(create=True)
+    except ValueError as error:
+      logger.error('Invalid archive upload tempdir: %s', error)
+      return JsonResponse({'success': False, 'error': INVALID_ARCHIVE_TEMPDIR_MESSAGE}, status=500)
+
+    try:
       for _ in request.FILES.values():  # This processes the upload.
         pass
     except StopUpload:
@@ -1608,6 +1612,9 @@ def upload_chunks(request):
       validate_upload_part(chunks['qquuid'], chunks['qqtotalparts'], chunks['qqpartindex'], expected_size)
     except UploadPartError as error:
       return JsonResponse({'success': False, 'error': str(error)}, status=409)
+    except ValueError as error:
+      logger.error('Invalid archive upload tempdir: %s', error)
+      return JsonResponse({'success': False, 'error': INVALID_ARCHIVE_TEMPDIR_MESSAGE}, status=500)
 
     # case where file is larger than the single chunk size
     if total_parts > 0:
@@ -1646,6 +1653,12 @@ def upload_complete(request):
     chunks = extract_upload_data(request, "POST")
   except (TypeError, ValueError) as error:
     return JsonResponse({'success': False, 'error': str(error)}, status=400)
+
+  try:
+    get_archive_upload_tempdir()
+  except ValueError as error:
+    logger.error('Invalid archive upload tempdir: %s', error)
+    return JsonResponse({'success': False, 'error': INVALID_ARCHIVE_TEMPDIR_MESSAGE}, status=500)
 
   try:
     response = perform_upload_task(request, **chunks)

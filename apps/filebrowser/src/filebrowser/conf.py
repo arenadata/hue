@@ -26,7 +26,11 @@ MAX_SNAPPY_DECOMPRESSION_SIZE = Config(
 
 ARCHIVE_UPLOAD_TEMPDIR = Config(
   key="archive_upload_tempdir",
-  help=_("Location on local filesystem where the uploaded archives are temporary stored."),
+  help=_(
+    "Absolute path on the local filesystem where uploaded archives and chunk parts are stored temporarily. "
+    "The web process, the temp_cleanup worker, and any Task Server V2 worker that assembles chunk parts must "
+    "use the same value and the same HUE_CONF_DIR; restart them after changing it."
+  ),
   default="/tmp/hue_uploads",
   type=str,
 )

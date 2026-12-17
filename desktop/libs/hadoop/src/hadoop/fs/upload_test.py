@@ -19,7 +19,7 @@ import os
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.core.files.uploadhandler import MemoryFileUploadHandler, TemporaryFileUploadHandler
+from django.core.files.uploadhandler import MemoryFileUploadHandler, StopUpload, TemporaryFileUploadHandler
 from django.test import RequestFactory
 
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
@@ -54,6 +54,40 @@ def _chunk_request(**overrides):
   }
   params.update(overrides)
   return _request(**params)
+
+
+def test_invalid_archive_tempdir_stops_chunk_upload():
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing('relative/archive')
+  try:
+    handler = FineUploaderChunkedUploadHandler(_chunk_request())
+  finally:
+    reset()
+
+  assert handler._is_chunk_upload is False
+  assert handler._invalid_archive_tempdir is True
+  assert handler.chunk_file_path is None
+
+  with pytest.raises(StopUpload):
+    handler.new_file('hdfs_file', 'data.csv', 'text/csv', 5)
+  with pytest.raises(StopUpload):
+    handler.receive_data_chunk(b'hello', 0)
+
+  assert not os.path.exists(os.path.join(os.getcwd(), '11111111-2222-3333-4444-555555555555_0'))
+
+
+def test_missing_archive_tempdir_is_created_for_chunk_upload(tmp_path):
+  missing = tmp_path / 'missing'
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(missing))
+  try:
+    handler = FineUploaderChunkedUploadHandler(_chunk_request())
+    handler.new_file('hdfs_file', 'data.csv', 'text/csv', 5)
+    assert handler.receive_data_chunk(b'hello', 0) is None
+    handler.file_complete(5)
+  finally:
+    reset()
+
+  part = missing / '11111111-2222-3333-4444-555555555555_0'
+  assert part.read_bytes() == b'hello'
 
 
 def test_non_chunk_upload_returns_raw_data_and_creates_no_zero_part(archive_dir):

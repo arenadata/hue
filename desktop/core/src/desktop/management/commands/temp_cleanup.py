@@ -22,7 +22,13 @@ from django.core.management.base import BaseCommand
 from django.utils.translation import gettext as _
 
 from desktop.conf import TEMP_CLEANUP
-from desktop.lib.temp_cleanup import run_cleanup_locked, run_cleanup_loop
+from desktop.lib.temp_cleanup import (
+  ARCHIVE_STATUS_DISABLED,
+  ARCHIVE_STATUS_SKIPPED,
+  log_archive_tempdir_configuration,
+  run_cleanup_locked,
+  run_cleanup_loop,
+)
 
 
 class Command(BaseCommand):
@@ -104,6 +110,8 @@ class Command(BaseCommand):
       self.stdout.write(self.style.WARNING('Temporary cleanup is disabled (temp_cleanup.enabled=False).'))
       return
 
+    log_archive_tempdir_configuration()
+
     ttl_hours = options['ttl_hours'] if options['ttl_hours'] is not None else TEMP_CLEANUP.TTL_HOURS.get()
     dry_run = options['dry_run'] if options['dry_run'] is not None else TEMP_CLEANUP.DRY_RUN.get()
     clean_legacy = options['legacy'] if options['legacy'] is not None else TEMP_CLEANUP.CLEAN_LEGACY_MAKO_DIRS.get()
@@ -180,15 +188,30 @@ class Command(BaseCommand):
       self.stdout.write(self.style.WARNING('Skipped: another Hue temporary cleanup is already running.'))
       return
 
+    archive_summary = (
+      result['archive_status']
+      if result['archive_status'] in (ARCHIVE_STATUS_SKIPPED, ARCHIVE_STATUS_DISABLED)
+      else str(len(result['archive']))
+    )
+    archive_reason = '; '.join(result['archive_errors'])
+    self.stdout.write(
+      'archive_tempdir=%s archive_status=%s archive_artifacts=%d%s'
+      % (
+        result['archive_tempdir'] or '<unset>',
+        result['archive_status'],
+        len(result['archive']),
+        ' reason=%s' % archive_reason if archive_reason else '',
+      )
+    )
     self.stdout.write(
       self.style.SUCCESS(
-        'Removed mako=%d vault=%d archive=%d django_uploads=%d indexer_staging=%d indexer_config=%d '
+        'Removed mako=%d vault=%d archive=%s django_uploads=%d indexer_staging=%d indexer_config=%d '
         'legacy_indexer_config=%d item(s) (ttl_hours=%d, dry_run=%s, legacy=%s, legacy_empty=%s, legacy_archive=%s, '
         'malformed_chunks=%s)'
         % (
           len(result['mako']),
           len(result['vault']),
-          len(result['archive']),
+          archive_summary,
           len(result['django_uploads']),
           len(result['indexer_staging']),
           len(result['indexer_config']),

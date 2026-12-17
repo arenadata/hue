@@ -59,7 +59,7 @@ from filebrowser.conf import (
 )
 from filebrowser.lib.rwx import expand_mode
 from filebrowser.utils import UploadPartError
-from filebrowser.views import _normalize_path, _read_parquet, snappy_installed, upload_chunks
+from filebrowser.views import _normalize_path, _read_parquet, snappy_installed, upload_chunks, upload_complete
 from hadoop import pseudo_hdfs4
 from hadoop.conf import UPLOAD_CHUNK_SIZE
 from hadoop.fs.upload import FineUploaderChunkedUploadHandler
@@ -1756,6 +1756,53 @@ class UploadChunksValidationTestCase(TestCase):
       assert response.status_code == 400
       assert self._body(response)['success'] is False
       assert os.listdir(self.archive) == []
+
+  def test_invalid_archive_tempdir_returns_500_without_writing(self):
+    reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing('relative/archive')
+    try:
+      response = self._post(self._url(), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+    finally:
+      reset()
+
+    assert response.status_code == 500
+    body = self._body(response)
+    assert body['success'] is False
+    assert 'archive_upload_tempdir' in body['error']
+    assert not os.path.exists(os.path.join(os.getcwd(), '123_0'))
+
+  def test_missing_archive_tempdir_is_created(self):
+    missing = os.path.join(self.archive, 'missing')
+    reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(missing)
+    try:
+      response = self._post(self._url(), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})
+    finally:
+      reset()
+
+    assert response.status_code == 200
+    assert self._body(response)['success'] is True
+    assert os.path.getsize(os.path.join(missing, '123_0')) == 5
+
+  def test_upload_complete_invalid_archive_tempdir_returns_500(self):
+    reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing('relative/archive')
+    try:
+      request = RequestFactory().post(
+        '/filebrowser/upload/complete',
+        data={
+          'qquuid': '123',
+          'qqfilename': 'test.txt',
+          'dest': '/tmp',
+          'qqtotalfilesize': '5',
+          'qqtotalparts': '1',
+          'qqpartindex': '0',
+          'qqchunksize': '5',
+        },
+      )
+      response = upload_complete(request)
+    finally:
+      reset()
+
+    assert response.status_code == 500
+    assert self._body(response)['success'] is False
 
   def test_invalid_destination_returns_400(self):
     response = self._post(self._url(dest='http://evil.example/path'), {'hdfs_file': SimpleUploadedFile('test.txt', b'hello')})

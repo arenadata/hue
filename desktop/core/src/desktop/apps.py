@@ -23,5 +23,10 @@ class DesktopConfig(AppConfig):
   verbose_name = 'Hue Desktop'
 
   def ready(self):
-    from desktop.lib.temp_cleanup import start_if_server_process
+    from desktop.lib.temp_cleanup import is_server_process, log_archive_tempdir_configuration, start_if_server_process
+
+    if is_server_process():
+      # Do not create the directory here: preload_app is False, but keeping startup read-only
+      # avoids any dependency on where Django's app registry is initialized.
+      log_archive_tempdir_configuration()
     start_if_server_process()
