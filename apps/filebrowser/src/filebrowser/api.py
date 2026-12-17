@@ -53,8 +53,10 @@ from filebrowser.conf import (
 )
 from filebrowser.lib.rwx import compress_mode, filetype, rwx
 from filebrowser.utils import (
+  INVALID_ARCHIVE_TEMPDIR_MESSAGE,
   UploadPartError,
   cleanup_upload_part,
+  get_archive_upload_tempdir,
   get_expected_chunk_part_size,
   parse_broker_url,
   validate_upload_part,
@@ -433,6 +435,12 @@ def upload_chunks(request):
       return JsonResponse({'success': False, 'error': 'Invalid chunk size'}, status=400)
 
     try:
+      get_archive_upload_tempdir(create=True)
+    except ValueError as error:
+      LOG.error('Invalid archive upload tempdir: %s', error)
+      return JsonResponse({'success': False, 'error': INVALID_ARCHIVE_TEMPDIR_MESSAGE}, status=500)
+
+    try:
       # Process the chunked file uploads using FineUploaderChunkedUploadHandler
       for _ in request.FILES.values():
         pass
@@ -453,6 +461,9 @@ def upload_chunks(request):
       validate_upload_part(chunks['qquuid'], chunks['qqtotalparts'], chunks['qqpartindex'], expected_size)
     except UploadPartError as error:
       return JsonResponse({'success': False, 'error': str(error)}, status=409)
+    except ValueError as error:
+      LOG.error('Invalid archive upload tempdir: %s', error)
+      return JsonResponse({'success': False, 'error': INVALID_ARCHIVE_TEMPDIR_MESSAGE}, status=500)
 
     # Check if the file is larger than the single chunk size
     if total_parts > 0:
@@ -496,6 +507,12 @@ def upload_complete(request):
     chunks = extract_upload_data(request, "POST")
   except (TypeError, ValueError) as error:
     return HttpResponse(str(error), status=400)
+
+  try:
+    get_archive_upload_tempdir()
+  except ValueError as error:
+    LOG.error('Invalid archive upload tempdir: %s', error)
+    return JsonResponse({'success': False, 'error': INVALID_ARCHIVE_TEMPDIR_MESSAGE}, status=500)
 
   try:
     response = perform_upload_task(request, **chunks)

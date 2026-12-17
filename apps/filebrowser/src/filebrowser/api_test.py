@@ -17,6 +17,7 @@
 
 import os
 import json
+import uuid
 import shutil
 import tempfile
 import urllib.parse
@@ -35,6 +36,38 @@ from filebrowser.conf import (
 )
 from filebrowser.utils import UploadPartError
 from hadoop.fs.upload import FineUploaderChunkedUploadHandler
+
+
+def test_upload_chunks_invalid_archive_tempdir_returns_500():
+  query = urllib.parse.urlencode(
+    {
+      'qquuid': str(uuid.uuid4()),
+      'qqfilename': 'test.txt',
+      'dest': '/tmp',
+      'qqtotalfilesize': '5',
+      'qqtotalparts': '1',
+      'qqpartindex': '0',
+      'qqchunksize': '5',
+    }
+  )
+  request = RequestFactory().post(
+    '/api/v1/storage/upload/chunks?' + query,
+    data={'hdfs_file': SimpleUploadedFile('test.txt', b'hello')},
+    content_type=MULTIPART_CONTENT,
+  )
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing('relative/archive')
+  try:
+    request.upload_handlers = [
+      FineUploaderChunkedUploadHandler(request),
+      MemoryFileUploadHandler(request),
+      TemporaryFileUploadHandler(request),
+    ]
+    response = api_upload_chunks(request)
+  finally:
+    reset()
+
+  assert response.status_code == 500
+  assert json.loads(response.content)['success'] is False
 
 
 class TestSimpleFileUploadAPI:

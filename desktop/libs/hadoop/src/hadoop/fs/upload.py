@@ -37,10 +37,11 @@ from desktop.lib.exceptions_renderable import PopupException
 from desktop.lib.fsmanager import get_client
 from desktop.lib.temp_paths import ARCHIVE_TEMP_PREFIX
 from desktop.lib.upload_lifecycle import is_safe_upload_id
-from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR, RESTRICT_FILE_EXTENSIONS
+from filebrowser.conf import RESTRICT_FILE_EXTENSIONS
 from filebrowser.utils import (
   calculate_total_size,
   generate_chunks,
+  get_archive_upload_tempdir,
   get_expected_chunk_part_size,
   validate_chunk_destination,
   validate_chunk_filename,
@@ -322,8 +323,18 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
       ):
         self._is_chunk_upload = False
 
+    self._archive_tempdir = None
+    self._invalid_archive_tempdir = False
+    if self._is_chunk_upload:
+      try:
+        self._archive_tempdir = get_archive_upload_tempdir(create=True)
+      except ValueError as error:
+        LOG.error('Stopping chunk upload %s: %s', self.qquuid, error)
+        self._invalid_archive_tempdir = True
+        self._is_chunk_upload = False
+
     self.chunk_file_path = (
-      os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), f'{self.qquuid}_{self.qqpartindex}')
+      os.path.join(self._archive_tempdir, f'{self.qquuid}_{self.qqpartindex}')
       if self._is_chunk_upload else None
     )
     self._expected_size = get_expected_chunk_part_size(self.qqchunksize, self.qqtotalfilesize)
@@ -345,6 +356,9 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
     # Keep this handler passive during handler initialization. For a chunk request
     # receive_data_chunk consumes the body; for a non-chunk request it returns the
     # data to the next handler.
+    if self._invalid_archive_tempdir:
+      raise StopUpload()
+
     if self._is_chunk_upload and field_name != self._expected_field_name:
       LOG.warning('Ignoring chunk upload %s: unexpected field name', self.qquuid)
       self._is_chunk_upload = False
@@ -355,7 +369,7 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
         descriptor, self._temp_path = tempfile.mkstemp(
           prefix=f'{ARCHIVE_TEMP_PREFIX}{self.qquuid}_{self.qqpartindex}.',
           suffix='.tmp',
-          dir=ARCHIVE_UPLOAD_TEMPDIR.get(),
+          dir=self._archive_tempdir,
         )
         self._temp_file = os.fdopen(descriptor, 'wb')
       except OSError as error:
@@ -371,6 +385,9 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
     - raw_data (bytes): The raw data of the chunk being uploaded.
     - start (int): The starting byte offset of the chunk within the file.
     """
+    if self._invalid_archive_tempdir:
+      raise StopUpload()
+
     if not self._is_chunk_upload or self._temp_file is None:
       return raw_data
 
