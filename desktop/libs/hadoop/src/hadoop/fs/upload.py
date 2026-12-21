@@ -32,7 +32,7 @@ from django.core.files.uploadhandler import FileUploadHandler, StopFutureHandler
 from django.utils.translation import gettext as _
 
 import hadoop.cluster
-from desktop.lib import fsmanager
+from desktop.lib import fsmanager, upload_lifecycle
 from desktop.lib.exceptions_renderable import PopupException
 from desktop.lib.fsmanager import get_client
 from desktop.lib.temp_paths import ARCHIVE_TEMP_PREFIX
@@ -325,6 +325,9 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
 
     self._archive_tempdir = None
     self._invalid_archive_tempdir = False
+    self._upload_lock = None
+    self._marker_refreshed = False
+    self._username = getattr(getattr(self.request, 'user', None), 'username', None)
     if self._is_chunk_upload:
       try:
         self._archive_tempdir = get_archive_upload_tempdir(create=True)
@@ -339,7 +342,56 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
     )
     self._expected_size = get_expected_chunk_part_size(self.qqchunksize, self.qqtotalfilesize)
 
+  def _acquire_upload_lock(self):
+    if self._upload_lock is None and self._is_chunk_upload and self._archive_tempdir and self.qquuid:
+      self._upload_lock = upload_lifecycle.upload_lock(self._archive_tempdir, self.qquuid, shared=True)
+      self._upload_lock.acquire()
+
+  def _release_upload_lock(self):
+    if self._upload_lock is not None:
+      self._upload_lock.release()
+      self._upload_lock = None
+
+  def _write_marker(self, refresh=False):
+    if not self._is_chunk_upload or not self._archive_tempdir or not self.qquuid:
+      return
+    if refresh:
+      upload_lifecycle.refresh_marker(
+        self._archive_tempdir,
+        self.qquuid,
+        self.qqtotalparts,
+        self.qqtotalfilesize,
+        self._username,
+        state=upload_lifecycle.STATE_ACTIVE,
+      )
+    else:
+      upload_lifecycle.write_marker(
+        self._archive_tempdir,
+        self.qquuid,
+        self.qqtotalparts,
+        self.qqtotalfilesize,
+        upload_lifecycle.STATE_ACTIVE,
+        self._username,
+      )
+    self._marker_refreshed = True
+
+  def _refresh_marker(self):
+    try:
+      self._write_marker(refresh=True)
+      self._marker_refreshed = True
+    except (upload_lifecycle.UploadOwnershipError, upload_lifecycle.UploadReplayError) as error:
+      LOG.warning('Stopping chunk upload %s: %s', self.qquuid, error)
+      self._cleanup_temp()
+      raise StopUpload()
+    except upload_lifecycle.UploadLifecycleError as error:
+      LOG.warning('Stopping chunk upload %s: %s', self.qquuid, error)
+      self._cleanup_temp()
+      raise StopUpload()
+    except OSError as error:
+      LOG.warning('Cannot refresh upload marker for %s: %s', self.qquuid, error)
+
   def _cleanup_temp(self):
+    self._release_upload_lock()
     if self._temp_file is not None:
       try:
         self._temp_file.close()
@@ -366,6 +418,32 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
       self._cleanup_temp()
     if self._is_chunk_upload:
       try:
+        existing = upload_lifecycle.read_marker(self._archive_tempdir, self.qquuid)
+      except (OSError, upload_lifecycle.UploadLifecycleError) as error:
+        LOG.warning('Stopping chunk upload %s: %s', self.qquuid, error)
+        self._cleanup_temp()
+        raise StopUpload()
+
+      try:
+        if existing is None:
+          # Claim a new upload ID with an exclusive lock so two first parts cannot
+          # overwrite each other's ownership.
+          with upload_lifecycle.upload_lock(self._archive_tempdir, self.qquuid, shared=False):
+            self._write_marker()
+        self._acquire_upload_lock()
+        if existing is not None:
+          self._write_marker(refresh=True)
+      except (upload_lifecycle.UploadOwnershipError, upload_lifecycle.UploadReplayError) as error:
+        LOG.warning('Stopping chunk upload %s: %s', self.qquuid, error)
+        self._cleanup_temp()
+        raise StopUpload()
+      except upload_lifecycle.UploadLifecycleError as error:
+        LOG.warning('Stopping chunk upload %s: %s', self.qquuid, error)
+        self._cleanup_temp()
+        raise StopUpload()
+      except OSError as error:
+        LOG.warning('Cannot write upload marker for %s: %s', self.qquuid, error)
+      try:
         descriptor, self._temp_path = tempfile.mkstemp(
           prefix=f'{ARCHIVE_TEMP_PREFIX}{self.qquuid}_{self.qqpartindex}.',
           suffix='.tmp',
@@ -390,6 +468,9 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
 
     if not self._is_chunk_upload or self._temp_file is None:
       return raw_data
+
+    if not self._marker_refreshed:
+      self._refresh_marker()
 
     try:
       self._temp_file.write(raw_data)
@@ -439,6 +520,7 @@ class FineUploaderChunkedUploadHandler(FileUploadHandler):
         'device': temp_stat.st_dev,
         'inode': temp_stat.st_ino,
       }
+      self._release_upload_lock()
     except OSError as error:
       LOG.error('Cannot finalize chunk %s_%s: %s', self.qquuid, self.qqpartindex, error)
       self._cleanup_temp()

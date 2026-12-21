@@ -20,6 +20,7 @@ import uuid
 
 import pytest
 
+from desktop.lib import upload_lifecycle
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
 from filebrowser.utils import (
   UploadPartError,
@@ -114,6 +115,20 @@ def archive_dir(tmp_path):
     yield tmp_path
   finally:
     reset()
+
+
+def test_cleanup_upload_chunks_checks_the_owner(archive_dir):
+  upload_id = str(uuid.uuid4())
+  _write_parts(upload_id, 1)
+  upload_lifecycle.write_marker(
+    str(archive_dir), upload_id, 1, 1024, upload_lifecycle.STATE_ACTIVE, 'alice'
+  )
+
+  cleanup_upload_chunks(upload_id, 1, user='bob')
+  assert os.path.exists(_part_paths(upload_id, 1)[0])
+
+  cleanup_upload_chunks(upload_id, 1, user='alice')
+  assert not os.path.exists(_part_paths(upload_id, 1)[0])
 
 
 def test_get_archive_upload_tempdir_rejects_invalid_config():

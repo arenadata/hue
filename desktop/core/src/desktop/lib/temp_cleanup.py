@@ -38,6 +38,16 @@ from desktop.lib.temp_paths import (
   is_system_tempdir,
   validate_archive_tempdir,
 )
+from desktop.lib.upload_lifecycle import (
+  UPLOAD_MARKER_DIR_NAME,
+  UploadLifecycleError,
+  cleanup_stale_markers,
+  is_marker_active,
+  is_safe_upload_id,
+  marker_path,
+  read_marker,
+  remove_marker,
+)
 
 try:
   import fcntl
@@ -239,8 +249,38 @@ def _is_system_tempdir(directory):
   return is_system_tempdir(directory)
 
 
-def cleanup_archive_tempdir(directory, ttl_hours=None, dry_run=False, clean_legacy=False, clean_malformed_chunks=False):
+def _archive_temp_upload_id(name):
+  if not name.startswith(ARCHIVE_TEMP_PREFIX):
+    return None
+  upload_id = name[len(ARCHIVE_TEMP_PREFIX):].split('_', 1)[0]
+  return upload_id if is_safe_upload_id(upload_id) else None
+
+
+def _has_active_marker(directory, upload_id, lease_seconds):
+  try:
+    return is_marker_active(
+      read_marker(directory, upload_id),
+      lease_seconds,
+      path=marker_path(directory, upload_id),
+    )
+  except (OSError, UploadLifecycleError):
+    # An unreadable marker directory must not make the cleaner delete an upload.
+    return True
+
+
+def cleanup_archive_tempdir(
+  directory,
+  ttl_hours=None,
+  dry_run=False,
+  clean_legacy=False,
+  clean_malformed_chunks=False,
+  active_lease_seconds=None,
+):
   ttl_hours = TEMP_CLEANUP.TTL_HOURS.get() if ttl_hours is None else ttl_hours
+  active_lease_seconds = (
+    TEMP_CLEANUP.ACTIVE_UPLOAD_LEASE_SECONDS.get()
+    if active_lease_seconds is None else active_lease_seconds
+  )
   cutoff = _cutoff(ttl_hours)
   removed = []
 
@@ -260,6 +300,8 @@ def cleanup_archive_tempdir(directory, ttl_hours=None, dry_run=False, clean_lega
   chunk_groups = defaultdict(list)
   for entry in entries:
     try:
+      if entry.name == UPLOAD_MARKER_DIR_NAME:
+        continue
       if entry.is_dir(follow_symlinks=False):
         if (entry.name.startswith(ARCHIVE_TEMP_PREFIX) or clean_legacy) and _is_old(entry.path, cutoff):
           if _remove_dir(entry.path, directory, dry_run):
@@ -271,27 +313,41 @@ def cleanup_archive_tempdir(directory, ttl_hours=None, dry_run=False, clean_lega
       continue
 
     match = ARCHIVE_PART_PATTERN.match(entry.name)
-    if match:
+    if match and is_safe_upload_id(match.group('upload_id')):
       chunk_groups[match.group('upload_id')].append(entry)
     elif clean_malformed_chunks and MALFORMED_CHUNK_PATTERN.match(entry.name):
       if _is_old(entry.path, cutoff) and _remove_file(entry.path, dry_run):
         action = 'Would remove' if dry_run else 'Removed'
         LOG.info('%s malformed chunk file %s (reason=malformed_orphan)', action, entry.path)
         removed.append(entry.path)
-    elif (entry.name.startswith(ARCHIVE_TEMP_PREFIX) and _is_old(entry.path, cutoff)
-          and _remove_file(entry.path, dry_run)):
-      removed.append(entry.path)
+    elif entry.name.startswith(ARCHIVE_TEMP_PREFIX):
+      upload_id = _archive_temp_upload_id(entry.name)
+      if upload_id and _has_active_marker(directory, upload_id, active_lease_seconds):
+        LOG.info('Preserving in-flight upload %s (reason=active_marker)', upload_id)
+        continue
+      if _is_old(entry.path, cutoff) and _remove_file(entry.path, dry_run):
+        removed.append(entry.path)
 
-  for parts in chunk_groups.values():
+  for upload_id, parts in chunk_groups.items():
     try:
+      if _has_active_marker(directory, upload_id, active_lease_seconds):
+        LOG.info('Preserving upload %s (reason=active_marker)', upload_id)
+        continue
       latest_mtime = max(os.lstat(entry.path).st_mtime for entry in parts)
     except OSError:
       continue
     if latest_mtime >= cutoff:
       continue
+    removed_count = 0
     for entry in parts:
       if _remove_file(entry.path, dry_run):
         removed.append(entry.path)
+        removed_count += 1
+    if removed_count == len(parts) and not dry_run:
+      try:
+        remove_marker(directory, upload_id)
+      except (OSError, UploadLifecycleError) as error:
+        LOG.warning('Cannot remove upload marker for %s: %s', upload_id, error)
 
   return removed
 
@@ -459,9 +515,11 @@ def run_cleanup(
     if clean_malformed_chunk_files is None else clean_malformed_chunk_files
   )
 
+  active_lease_seconds = TEMP_CLEANUP.ACTIVE_UPLOAD_LEASE_SECONDS.get()
   archive_enabled = TEMP_CLEANUP.CLEAN_ARCHIVE_TEMPDIR.get()
   archive_validation = validate_archive_tempdir(_get_archive_tempdir()) if archive_enabled else None
   archive_errors = []
+  upload_marker_items = []
   if archive_enabled and archive_validation.valid:
     if _is_system_tempdir(archive_validation.path):
       archive_errors = [
@@ -478,6 +536,12 @@ def run_cleanup(
         dry_run=dry_run,
         clean_legacy=clean_legacy_archive,
         clean_malformed_chunks=clean_malformed_chunk_files,
+        active_lease_seconds=active_lease_seconds,
+      )
+      upload_marker_items = cleanup_stale_markers(
+        archive_validation.path,
+        active_lease_seconds,
+        dry_run=dry_run,
       )
       archive_status = ARCHIVE_STATUS_CLEANED
   elif archive_enabled:
@@ -503,6 +567,7 @@ def run_cleanup(
       clean_legacy_vault=clean_legacy_vault,
     ),
     'archive': archive_items,
+    'upload_markers': upload_marker_items,
     'django_uploads': (
       cleanup_django_uploads(ttl_hours=ttl_hours, dry_run=dry_run)
       if TEMP_CLEANUP.CLEAN_DJANGO_UPLOADS.get() else []
@@ -523,15 +588,19 @@ def run_cleanup(
     'archive_tempdir': archive_validation.path if archive_validation else None,
     'archive_errors': archive_errors,
   }
-  item_keys = ('mako', 'vault', 'archive', 'django_uploads', 'indexer_staging', 'indexer_config', 'legacy_indexer_config')
+  item_keys = (
+    'mako', 'vault', 'archive', 'upload_markers', 'django_uploads',
+    'indexer_staging', 'indexer_config', 'legacy_indexer_config',
+  )
   LOG.info(
-    'Hue temporary cleanup removed %d item(s): mako=%d vault=%d archive=%d '
+    'Hue temporary cleanup removed %d item(s): mako=%d vault=%d archive=%d upload_markers=%d '
     'django_uploads=%d indexer_staging=%d indexer_config=%d legacy_indexer_config=%d '
     '(ttl_hours=%s, dry_run=%s, archive_status=%s, archive_tempdir=%s)',
     sum(len(result[key]) for key in item_keys),
     len(result['mako']),
     len(result['vault']),
     len(result['archive']),
+    len(result['upload_markers']),
     len(result['django_uploads']),
     len(result['indexer_staging']),
     len(result['indexer_config']),

@@ -16,12 +16,14 @@
 # limitations under the License.
 
 import os
+from types import SimpleNamespace
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.files.uploadhandler import MemoryFileUploadHandler, StopUpload, TemporaryFileUploadHandler
 from django.test import RequestFactory
 
+from desktop.lib import upload_lifecycle
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
 from hadoop.fs.upload import FineUploaderChunkedUploadHandler, HDFSfileUploadHandler
 
@@ -53,7 +55,9 @@ def _chunk_request(**overrides):
     'dest': '/tmp',
   }
   params.update(overrides)
-  return _request(**params)
+  request = _request(**params)
+  request.user = SimpleNamespace(username='tester')
+  return request
 
 
 def test_invalid_archive_tempdir_stops_chunk_upload():
@@ -88,6 +92,83 @@ def test_missing_archive_tempdir_is_created_for_chunk_upload(tmp_path):
 
   part = missing / '11111111-2222-3333-4444-555555555555_0'
   assert part.read_bytes() == b'hello'
+
+
+def test_chunk_upload_creates_an_active_marker(archive_dir):
+  request = _chunk_request()
+  request.user = SimpleNamespace(username='alice')
+  handler = FineUploaderChunkedUploadHandler(request)
+
+  handler.new_file('hdfs_file', 'data.csv', 'text/csv', 5)
+  handler.receive_data_chunk(b'hello', 0)
+  handler.file_complete(5)
+
+  marker = upload_lifecycle.read_marker(str(archive_dir), '11111111-2222-3333-4444-555555555555')
+
+  assert marker['state'] == upload_lifecycle.STATE_ACTIVE
+  assert marker['user'] == 'alice'
+  assert marker['expected_parts'] == 1
+  assert marker['expected_size'] == 5
+
+
+def test_chunk_part_refreshes_the_marker(archive_dir, monkeypatch):
+  clock = [1000.0]
+  monkeypatch.setattr(upload_lifecycle.time, 'time', lambda: clock[0])
+  request = _chunk_request()
+  request.user = SimpleNamespace(username='alice')
+  handler = FineUploaderChunkedUploadHandler(request)
+
+  handler.new_file('hdfs_file', 'data.csv', 'text/csv', 5)
+  clock[0] = 1001.0
+  handler._marker_refreshed = False
+  handler.receive_data_chunk(b'hello', 0)
+
+  marker = upload_lifecycle.read_marker(str(archive_dir), '11111111-2222-3333-4444-555555555555')
+
+  assert marker['created_at'] == 1000.0
+  assert marker['updated_at'] == 1001.0
+
+
+def test_chunk_handler_releases_the_upload_lock(archive_dir):
+  request = _chunk_request()
+  request.user = SimpleNamespace(username='tester')
+  handler = FineUploaderChunkedUploadHandler(request)
+
+  handler.new_file('hdfs_file', 'data.csv', 'text/csv', 5)
+  handler.receive_data_chunk(b'hello', 0)
+  handler.file_complete(5)
+
+  lock = upload_lifecycle.upload_lock(
+    str(archive_dir), '11111111-2222-3333-4444-555555555555', blocking=False
+  )
+  lock.acquire()
+  lock.release()
+
+
+def test_foreign_owner_stops_a_chunk_part(archive_dir):
+  upload_lifecycle.write_marker(
+    str(archive_dir), '11111111-2222-3333-4444-555555555555', 1, 5, upload_lifecycle.STATE_ACTIVE, 'alice'
+  )
+  request = _chunk_request()
+  request.user = SimpleNamespace(username='bob')
+  handler = FineUploaderChunkedUploadHandler(request)
+
+  with pytest.raises(StopUpload):
+    handler.new_file('hdfs_file', 'data.csv', 'text/csv', 5)
+
+
+def test_terminal_marker_stops_a_chunk_part(archive_dir):
+  upload_id = '11111111-2222-3333-4444-555555555555'
+  upload_lifecycle.write_marker(
+    str(archive_dir), upload_id, 1, 5, upload_lifecycle.STATE_ACTIVE, 'alice'
+  )
+  upload_lifecycle.mark_completed(str(archive_dir), upload_id, 'alice')
+  request = _chunk_request()
+  request.user = SimpleNamespace(username='alice')
+  handler = FineUploaderChunkedUploadHandler(request)
+
+  with pytest.raises(StopUpload):
+    handler.new_file('hdfs_file', 'data.csv', 'text/csv', 5)
 
 
 def test_non_chunk_upload_returns_raw_data_and_creates_no_zero_part(archive_dir):
@@ -151,6 +232,7 @@ def test_chunk_endpoint_allowlist_accepts_public_api_path(archive_dir):
       'dest': '/tmp',
     },
   )
+  request.user = SimpleNamespace(username='tester')
   handler = FineUploaderChunkedUploadHandler(request)
 
   handler.new_file('hdfs_file', 'data.csv', 'text/csv', 5)
@@ -336,6 +418,7 @@ def test_multipart_handler_chain_writes_chunk_and_keeps_files_empty(archive_dir)
     '&qqfilename=data.csv&dest=/tmp&qqtotalfilesize=10&qqtotalparts=1&qqchunksize=10',
     {'hdfs_file': SimpleUploadedFile('data.csv', b'chunk-body', content_type='text/csv')},
   )
+  request.user = SimpleNamespace(username='tester')
   request.upload_handlers = [
     FineUploaderChunkedUploadHandler(request),
     MemoryFileUploadHandler(request),

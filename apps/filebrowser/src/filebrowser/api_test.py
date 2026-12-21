@@ -21,6 +21,7 @@ import uuid
 import shutil
 import tempfile
 import urllib.parse
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -496,6 +497,7 @@ class TestUploadChunksValidationAPI(TestCase):
 
   def _post(self, url, data, content_type=MULTIPART_CONTENT):
     request = RequestFactory().post(url, data=data, content_type=content_type)
+    request.user = SimpleNamespace(username='tester')
     request.upload_handlers = [
       FineUploaderChunkedUploadHandler(request),
       MemoryFileUploadHandler(request),

@@ -26,7 +26,7 @@ import pytest
 from django.core.management import call_command
 
 from desktop.conf import TEMP_CLEANUP
-from desktop.lib import temp_cleanup
+from desktop.lib import temp_cleanup, upload_lifecycle
 from desktop.lib.temp_paths import ARCHIVE_TEMP_PREFIX
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
 
@@ -224,6 +224,76 @@ def test_cleanup_archive_tempdir(tmp_path):
   assert str(old_dir) in removed
   assert str(foreign_dir) not in removed
   assert str(foreign_file) not in removed
+
+
+def test_cleanup_archive_tempdir_preserves_active_marker_group(tmp_path):
+  archive = tmp_path / 'archive'
+  archive.mkdir()
+  upload_id = '11111111-2222-3333-4444-555555555555'
+  part = archive / ('%s_0' % upload_id)
+  part.write_text('data\n')
+  _touch_old(part)
+  upload_lifecycle.write_marker(
+    str(archive), upload_id, 1, 5, upload_lifecycle.STATE_ACTIVE, 'alice'
+  )
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=0)
+
+  assert part.exists()
+  assert upload_lifecycle.read_marker(str(archive), upload_id) is not None
+  assert removed == []
+
+
+def test_cleanup_archive_tempdir_preserves_in_flight_temp_file(tmp_path):
+  archive = tmp_path / 'archive'
+  archive.mkdir()
+  upload_id = '11111111-2222-3333-4444-555555555555'
+  temp_file = archive / ('%s%s_0.random.tmp' % (ARCHIVE_TEMP_PREFIX, upload_id))
+  temp_file.write_text('partial\n')
+  _touch_old(temp_file)
+  upload_lifecycle.write_marker(
+    str(archive), upload_id, 1, 5, upload_lifecycle.STATE_ACTIVE, 'alice'
+  )
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=0)
+
+  assert temp_file.exists()
+  assert removed == []
+
+
+def test_cleanup_archive_tempdir_removes_stale_marker_group(tmp_path):
+  archive = tmp_path / 'archive'
+  archive.mkdir()
+  upload_id = '11111111-2222-3333-4444-555555555555'
+  part = archive / ('%s_0' % upload_id)
+  part.write_text('data\n')
+  _touch_old(part)
+  stale_time = time.time() - 3600
+  upload_lifecycle.write_marker(
+    str(archive), upload_id, 1, 5, upload_lifecycle.STATE_ACTIVE, 'alice', now=stale_time
+  )
+
+  removed = temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=1, active_lease_seconds=60)
+
+  assert str(part) in removed
+  assert not part.exists()
+  assert upload_lifecycle.read_marker(str(archive), upload_id) is None
+
+
+def test_cleanup_archive_tempdir_never_removes_marker_directory(tmp_path):
+  archive = tmp_path / 'archive'
+  archive.mkdir()
+  upload_id = '11111111-2222-3333-4444-555555555555'
+  upload_lifecycle.write_marker(
+    str(archive), upload_id, 1, 5, upload_lifecycle.STATE_ACTIVE, 'alice'
+  )
+  marker_directory = upload_lifecycle.marker_dir(str(archive))
+  _touch_old(marker_directory)
+
+  temp_cleanup.cleanup_archive_tempdir(str(archive), ttl_hours=0, clean_legacy=True)
+
+  assert os.path.isdir(marker_directory)
+  assert upload_lifecycle.read_marker(str(archive), upload_id) is not None
 
 
 def test_cleanup_archive_tempdir_legacy_requires_explicit_flag(tmp_path):
@@ -586,6 +656,7 @@ def test_run_cleanup_includes_new_categories(monkeypatch, tmp_path):
     'mako',
     'vault',
     'archive',
+    'upload_markers',
     'django_uploads',
     'indexer_staging',
     'indexer_config',
@@ -883,6 +954,7 @@ def test_run_cleanup_skips_archive_category_when_disabled(monkeypatch):
     disabled()
 
   assert result['archive'] == []
+  assert result['upload_markers'] == []
   assert result['archive_status'] == temp_cleanup.ARCHIVE_STATUS_DISABLED
   assert result['archive_tempdir'] is None
   assert result['archive_errors'] == []
@@ -894,6 +966,7 @@ def _fake_cleanup_result(**overrides):
     'mako': [],
     'vault': [],
     'archive': [],
+    'upload_markers': [],
     'django_uploads': [],
     'indexer_staging': [],
     'indexer_config': [],
@@ -957,6 +1030,33 @@ def test_run_cleanup_cleans_valid_archive_tempdir(monkeypatch, tmp_path):
   assert result['archive_tempdir'] == os.path.realpath(str(archive))
   assert str(old) in result['archive']
   assert not old.exists()
+
+
+def test_run_cleanup_reports_stale_upload_markers(monkeypatch, tmp_path):
+  _stub_non_archive_cleaners(monkeypatch)
+  archive = tmp_path / 'archive'
+  archive.mkdir()
+  upload_id = '11111111-2222-3333-4444-555555555555'
+  upload_lifecycle.write_marker(
+    str(archive),
+    upload_id,
+    1,
+    5,
+    upload_lifecycle.STATE_ACTIVE,
+    'alice',
+    now=time.time() - 3600,
+  )
+  marker = upload_lifecycle.marker_path(str(archive), upload_id)
+  reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing(str(archive))
+  lease = TEMP_CLEANUP.ACTIVE_UPLOAD_LEASE_SECONDS.set_for_testing(60)
+  try:
+    result = temp_cleanup.run_cleanup(ttl_hours=1, dry_run=False)
+  finally:
+    reset()
+    lease()
+
+  assert result['upload_markers'] == [marker]
+  assert upload_lifecycle.read_marker(str(archive), upload_id) is None
 
 
 def test_run_cleanup_dry_run_reports_archive_path_and_count(monkeypatch, tmp_path):

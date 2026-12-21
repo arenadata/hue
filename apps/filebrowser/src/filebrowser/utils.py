@@ -25,7 +25,11 @@ import redis
 from desktop.conf import TASK_SERVER_V2
 from desktop.lib.django_util import JsonResponse
 from desktop.lib.temp_paths import ARCHIVE_UPLOAD_TEMPDIR_KEY, NUL_CHARACTER, validate_archive_tempdir
-from desktop.lib.upload_lifecycle import is_safe_upload_id
+from desktop.lib.upload_lifecycle import (
+  UploadLifecycleError,
+  is_safe_upload_id,
+  validate_upload_owner,
+)
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
 
 LOG = logging.getLogger()
@@ -35,6 +39,8 @@ DEFAULT_WRITE_SIZE = 1024 * 1024 * 128
 
 CHUNK_DESTINATION_SCHEMES = ('hdfs', 's3a', 'abfs', 'ofs', 'local')
 INVALID_ARCHIVE_TEMPDIR_MESSAGE = 'Invalid %s configuration' % ARCHIVE_UPLOAD_TEMPDIR_KEY
+UPLOAD_OWNERSHIP_ERROR_MESSAGE = 'Upload belongs to another user'
+UPLOAD_REPLAY_ERROR_MESSAGE = 'Upload id has already been used'
 
 
 class UploadPartError(Exception):
@@ -154,12 +160,14 @@ def calculate_total_size(uuid, totalparts):
   return total
 
 
-def cleanup_upload_chunks(uuid, totalparts):
+def cleanup_upload_chunks(uuid, totalparts, user=None):
   if not uuid or totalparts is None:
     return
   try:
+    if user is not None:
+      validate_upload_owner(get_archive_upload_tempdir(), uuid, user)
     files = get_upload_part_paths(uuid, totalparts)
-  except ValueError as error:
+  except (ValueError, UploadLifecycleError) as error:
     LOG.warning("Refusing to clean upload chunks for upload id '%s': %s", uuid, error)
     return
   for file_path in files:
