@@ -70,7 +70,15 @@ from desktop.lib.i18n import smart_str
 from desktop.lib.paths import SAFE_CHARACTERS_URI, SAFE_CHARACTERS_URI_COMPONENTS
 from desktop.lib.tasks.compress_files.compress_utils import compress_files_in_hdfs
 from desktop.lib.tasks.extract_archive.extract_utils import extract_archive_in_hdfs
-from desktop.lib.upload_lifecycle import is_safe_upload_id
+from desktop.lib.upload_lifecycle import (
+  UploadLifecycleError,
+  UploadOwnershipError,
+  UploadReplayError,
+  is_safe_upload_id,
+  mark_aborted,
+  mark_completed,
+  validate_upload_owner,
+)
 from desktop.lib.view_util import is_ajax
 from desktop.views import serve_403_error
 from filebrowser.conf import (
@@ -102,6 +110,8 @@ from filebrowser.lib.archives import archive_factory
 from filebrowser.lib.rwx import filetype, rwx
 from filebrowser.utils import (
   INVALID_ARCHIVE_TEMPDIR_MESSAGE,
+  UPLOAD_OWNERSHIP_ERROR_MESSAGE,
+  UPLOAD_REPLAY_ERROR_MESSAGE,
   UploadPartError,
   cleanup_upload_chunks,
   cleanup_upload_part,
@@ -1473,6 +1483,22 @@ def _create_response(request, _fs, result="success", data="Success"):
   }
 
 
+def _current_username(request):
+  return getattr(getattr(request, 'user', None), 'username', None)
+
+
+def _transition_upload_marker(root, upload_id, username, completed):
+  if not is_safe_upload_id(upload_id):
+    return
+  try:
+    if completed:
+      mark_completed(root, upload_id, username)
+    else:
+      mark_aborted(root, upload_id, username)
+  except (OSError, UploadLifecycleError) as error:
+    logger.warning('Cannot update upload marker for %s: %s', upload_id, error)
+
+
 def perform_upload_task(request, *args, **kwargs):
   """
   Uploads a file to the specified destination.
@@ -1512,12 +1538,21 @@ def perform_upload_task(request, *args, **kwargs):
     result = "task started %s" % task_id
     logger.info("Task started %s" % task_id)
   else:
+    lifecycle_root = get_archive_upload_tempdir()
+    upload_id = kwargs.get('qquuid')
+    username = _current_username(request)
+
+    if is_safe_upload_id(upload_id):
+      validate_upload_owner(lifecycle_root, upload_id, username)
+
     try:
       _fs = upload_class(request, **kwargs)
       _fs.upload()
     except Exception:
-      cleanup_upload_chunks(kwargs.get('qquuid'), kwargs.get('qqtotalparts'))
+      cleanup_upload_chunks(kwargs.get('qquuid'), kwargs.get('qqtotalparts'), user=username)
+      _transition_upload_marker(lifecycle_root, upload_id, username, completed=False)
       raise
+    _transition_upload_marker(lifecycle_root, upload_id, username, completed=True)
     if scheme == 'hdfs':
       result = _massage_stats(request, stat_absolute_path(_fs.filepath, request.fs.stats(_fs.filepath)))
     else:
@@ -1595,6 +1630,13 @@ def upload_chunks(request):
       return JsonResponse({'success': False, 'error': INVALID_ARCHIVE_TEMPDIR_MESSAGE}, status=500)
 
     try:
+      validate_upload_owner(get_archive_upload_tempdir(), chunks['qquuid'], _current_username(request))
+    except UploadOwnershipError:
+      return JsonResponse({'success': False, 'error': UPLOAD_OWNERSHIP_ERROR_MESSAGE}, status=403)
+    except UploadReplayError:
+      return JsonResponse({'success': False, 'error': UPLOAD_REPLAY_ERROR_MESSAGE}, status=409)
+
+    try:
       for _ in request.FILES.values():  # This processes the upload.
         pass
     except StopUpload:
@@ -1631,6 +1673,10 @@ def upload_chunks(request):
         failed = False
         request.META['chunk_upload_part_kept'] = True
         return result
+      except UploadOwnershipError:
+        return JsonResponse({'success': False, 'error': UPLOAD_OWNERSHIP_ERROR_MESSAGE}, status=403)
+      except UploadReplayError:
+        return JsonResponse({'success': False, 'error': UPLOAD_REPLAY_ERROR_MESSAGE}, status=409)
       except ValueError as error:
         return JsonResponse({'success': False, 'error': str(error)}, status=400)
       except Exception as e:
@@ -1661,8 +1707,19 @@ def upload_complete(request):
     return JsonResponse({'success': False, 'error': INVALID_ARCHIVE_TEMPDIR_MESSAGE}, status=500)
 
   try:
+    validate_upload_owner(get_archive_upload_tempdir(), chunks['qquuid'], _current_username(request))
+  except UploadOwnershipError:
+    return JsonResponse({'success': False, 'error': UPLOAD_OWNERSHIP_ERROR_MESSAGE}, status=403)
+  except UploadReplayError:
+    return JsonResponse({'success': False, 'error': UPLOAD_REPLAY_ERROR_MESSAGE}, status=409)
+
+  try:
     response = perform_upload_task(request, **chunks)
     return JsonResponse(response)
+  except UploadOwnershipError:
+    return JsonResponse({'success': False, 'error': UPLOAD_OWNERSHIP_ERROR_MESSAGE}, status=403)
+  except UploadReplayError:
+    return JsonResponse({'success': False, 'error': UPLOAD_REPLAY_ERROR_MESSAGE}, status=409)
   except ValueError as error:
     return JsonResponse({'success': False, 'error': str(error)}, status=400)
   except Exception as e:

@@ -43,6 +43,7 @@ from desktop.lib.fs.ozone.ofs import get_ofs_home_directory
 from desktop.lib.i18n import smart_str
 from desktop.lib.tasks.compress_files.compress_utils import compress_files_in_hdfs
 from desktop.lib.tasks.extract_archive.extract_utils import extract_archive_in_hdfs
+from desktop.lib.upload_lifecycle import UploadOwnershipError, UploadReplayError, validate_upload_owner
 from filebrowser.conf import (
   ENABLE_EXTRACT_UPLOADED_ARCHIVE,
   FILE_DOWNLOAD_CACHE_CONTROL,
@@ -54,6 +55,8 @@ from filebrowser.conf import (
 from filebrowser.lib.rwx import compress_mode, filetype, rwx
 from filebrowser.utils import (
   INVALID_ARCHIVE_TEMPDIR_MESSAGE,
+  UPLOAD_OWNERSHIP_ERROR_MESSAGE,
+  UPLOAD_REPLAY_ERROR_MESSAGE,
   UploadPartError,
   cleanup_upload_part,
   get_archive_upload_tempdir,
@@ -441,6 +444,17 @@ def upload_chunks(request):
       return JsonResponse({'success': False, 'error': INVALID_ARCHIVE_TEMPDIR_MESSAGE}, status=500)
 
     try:
+      validate_upload_owner(
+        get_archive_upload_tempdir(),
+        chunks['qquuid'],
+        getattr(getattr(request, 'user', None), 'username', None),
+      )
+    except UploadOwnershipError:
+      return JsonResponse({'success': False, 'error': UPLOAD_OWNERSHIP_ERROR_MESSAGE}, status=403)
+    except UploadReplayError:
+      return JsonResponse({'success': False, 'error': UPLOAD_REPLAY_ERROR_MESSAGE}, status=409)
+
+    try:
       # Process the chunked file uploads using FineUploaderChunkedUploadHandler
       for _ in request.FILES.values():
         pass
@@ -481,6 +495,10 @@ def upload_chunks(request):
         request.META['chunk_upload_part_kept'] = True
         return result
 
+      except UploadOwnershipError:
+        return JsonResponse({'success': False, 'error': UPLOAD_OWNERSHIP_ERROR_MESSAGE}, status=403)
+      except UploadReplayError:
+        return JsonResponse({'success': False, 'error': UPLOAD_REPLAY_ERROR_MESSAGE}, status=409)
       except ValueError as error:
         return HttpResponse(str(error), status=400)
       except Exception as e:
@@ -515,8 +533,23 @@ def upload_complete(request):
     return JsonResponse({'success': False, 'error': INVALID_ARCHIVE_TEMPDIR_MESSAGE}, status=500)
 
   try:
+    validate_upload_owner(
+      get_archive_upload_tempdir(),
+      chunks['qquuid'],
+      getattr(getattr(request, 'user', None), 'username', None),
+    )
+  except UploadOwnershipError:
+    return JsonResponse({'success': False, 'error': UPLOAD_OWNERSHIP_ERROR_MESSAGE}, status=403)
+  except UploadReplayError:
+    return JsonResponse({'success': False, 'error': UPLOAD_REPLAY_ERROR_MESSAGE}, status=409)
+
+  try:
     response = perform_upload_task(request, **chunks)
     return JsonResponse(response)
+  except UploadOwnershipError:
+    return JsonResponse({'success': False, 'error': UPLOAD_OWNERSHIP_ERROR_MESSAGE}, status=403)
+  except UploadReplayError:
+    return JsonResponse({'success': False, 'error': UPLOAD_REPLAY_ERROR_MESSAGE}, status=409)
   except ValueError as error:
     return HttpResponse(str(error), status=400)
   except Exception as e:

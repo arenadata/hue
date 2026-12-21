@@ -2289,6 +2289,16 @@ TEMP_CLEANUP = ConfigSection(
       type=coerce_positive_integer,
       help=_('Only remove Hue temporary artifacts older than this many hours.')
     ),
+    ACTIVE_UPLOAD_LEASE_SECONDS=Config(
+      key='active_upload_lease_seconds',
+      default=86400,
+      type=coerce_positive_integer,
+      help=_(
+        'How long an upload lifecycle marker is considered active. This is independent of ttl_hours, '
+        'so --ttl-hours=0 cannot remove an active chunk group. It must exceed the longest expected '
+        'chunk upload pause.'
+      )
+    ),
     DRY_RUN=Config(
       key='dry_run',
       default=False,

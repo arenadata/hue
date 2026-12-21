@@ -27,6 +27,7 @@ import urllib.parse
 import urllib.request
 from io import BytesIO
 from time import sleep, time
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import unquote as urllib_unquote
 
@@ -48,6 +49,7 @@ from aws.s3.s3fs import S3FileSystemException
 from aws.s3.s3test_utils import get_test_bucket
 from azure.conf import ABFS_CLUSTERS, is_abfs_enabled, is_adls_enabled
 from desktop.conf import OZONE, RAZ, is_ofs_enabled, is_oozie_enabled
+from desktop.lib import upload_lifecycle
 from desktop.lib.django_test_util import make_logged_in_client
 from desktop.lib.test_utils import add_permission, add_to_group, grant_access, remove_from_group
 from desktop.lib.view_util import location_to_url
@@ -1594,6 +1596,7 @@ class UploadChunksValidationTestCase(TestCase):
 
   def _post(self, url, data, content_type=MULTIPART_CONTENT):
     request = RequestFactory().post(url, data=data, content_type=content_type)
+    request.user = SimpleNamespace(username='tester')
     request.upload_handlers = [
       FineUploaderChunkedUploadHandler(request),
       MemoryFileUploadHandler(request),
@@ -1781,6 +1784,68 @@ class UploadChunksValidationTestCase(TestCase):
     assert response.status_code == 200
     assert self._body(response)['success'] is True
     assert os.path.getsize(os.path.join(missing, '123_0')) == 5
+
+  def test_foreign_owner_chunk_part_returns_403(self):
+    upload_lifecycle.write_marker(
+      self.archive, '123', 1, 5, upload_lifecycle.STATE_ACTIVE, 'alice'
+    )
+    request = RequestFactory().post(
+      self._url(), data={'hdfs_file': SimpleUploadedFile('test.txt', b'hello')}, content_type=MULTIPART_CONTENT
+    )
+    request.user = SimpleNamespace(username='bob')
+    request.upload_handlers = [
+      FineUploaderChunkedUploadHandler(request),
+      MemoryFileUploadHandler(request),
+      TemporaryFileUploadHandler(request),
+    ]
+
+    response = upload_chunks(request)
+
+    assert response.status_code == 403
+    assert self._body(response)['success'] is False
+
+  def test_terminal_upload_id_returns_409(self):
+    upload_lifecycle.write_marker(
+      self.archive, '123', 1, 5, upload_lifecycle.STATE_ACTIVE, 'alice'
+    )
+    upload_lifecycle.mark_completed(self.archive, '123', 'alice')
+    request = RequestFactory().post(
+      self._url(), data={'hdfs_file': SimpleUploadedFile('test.txt', b'hello')}, content_type=MULTIPART_CONTENT
+    )
+    request.user = SimpleNamespace(username='alice')
+    request.upload_handlers = [
+      FineUploaderChunkedUploadHandler(request),
+      MemoryFileUploadHandler(request),
+      TemporaryFileUploadHandler(request),
+    ]
+
+    response = upload_chunks(request)
+
+    assert response.status_code == 409
+    assert self._body(response)['success'] is False
+
+  def test_foreign_owner_upload_complete_returns_403(self):
+    upload_lifecycle.write_marker(
+      self.archive, '123', 1, 5, upload_lifecycle.STATE_ACTIVE, 'alice'
+    )
+    request = RequestFactory().post(
+      '/filebrowser/upload/complete',
+      data={
+        'qquuid': '123',
+        'qqfilename': 'test.txt',
+        'dest': '/tmp',
+        'qqtotalfilesize': '5',
+        'qqtotalparts': '1',
+        'qqpartindex': '0',
+        'qqchunksize': '5',
+      },
+    )
+    request.user = SimpleNamespace(username='bob')
+
+    response = upload_complete(request)
+
+    assert response.status_code == 403
+    assert self._body(response)['success'] is False
 
   def test_upload_complete_invalid_archive_tempdir_returns_500(self):
     reset = ARCHIVE_UPLOAD_TEMPDIR.set_for_testing('relative/archive')

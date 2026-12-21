@@ -205,13 +205,14 @@ class Command(BaseCommand):
     )
     self.stdout.write(
       self.style.SUCCESS(
-        'Removed mako=%d vault=%d archive=%s django_uploads=%d indexer_staging=%d indexer_config=%d '
-        'legacy_indexer_config=%d item(s) (ttl_hours=%d, dry_run=%s, legacy=%s, legacy_empty=%s, legacy_archive=%s, '
-        'malformed_chunks=%s)'
+        'Removed mako=%d vault=%d archive=%s upload_markers=%d django_uploads=%d indexer_staging=%d '
+        'indexer_config=%d legacy_indexer_config=%d item(s) '
+        '(ttl_hours=%d, dry_run=%s, legacy=%s, legacy_empty=%s, legacy_archive=%s, malformed_chunks=%s)'
         % (
           len(result['mako']),
           len(result['vault']),
           archive_summary,
+          len(result['upload_markers']),
           len(result['django_uploads']),
           len(result['indexer_staging']),
           len(result['indexer_config']),

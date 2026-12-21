@@ -19,6 +19,7 @@ import os
 import sys
 import json
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -274,12 +275,14 @@ class TestMultipleProxyMiddleware(TestCase):
 
 
 def _chunk_upload_request():
-  return RequestFactory().post(
+  request = RequestFactory().post(
     '/filebrowser/upload/chunks/file?qquuid=123&qqpartindex=0&qqpartbyteoffset=0'
     '&qqtotalfilesize=5&qqtotalparts=1&qqchunksize=5&qqfilename=test.txt&dest=/tmp',
     data={'hdfs_file': SimpleUploadedFile('test.txt', b'hello')},
     content_type=MULTIPART_CONTENT,
   )
+  request.user = SimpleNamespace(username='tester')
+  return request
 
 
 def _install_chunk_handlers(request):
