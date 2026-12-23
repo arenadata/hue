@@ -24,9 +24,7 @@ from __future__ import annotations
 import os
 import re
 import time
-import atexit
 import base64
-import shutil
 import logging
 import tempfile
 import ipaddress
@@ -79,7 +77,6 @@ def _default_ccache_path() -> str:
     global _ccache_dir
     if _ccache_dir is None:
         _ccache_dir = tempfile.mkdtemp(prefix='%s%d_' % (VAULT_DIR_PREFIX, os.getpid()))
-        atexit.register(shutil.rmtree, _ccache_dir, ignore_errors=True)
     return os.path.join(_ccache_dir, 'ccache')
 
 

@@ -19,7 +19,6 @@
 
 import os
 import bz2
-import shutil
 import tarfile
 import tempfile
 import posixpath
@@ -91,13 +90,9 @@ class ZipArchive(Archive):
     # Store all extracted files in a temporary directory.
     directory = _make_temp_dir()
 
-    try:
-      dirs, files = self._filenames()
-      self._create_dirs(directory, dirs)
-      self._create_files(directory, files)
-    except Exception:
-      shutil.rmtree(directory, ignore_errors=True)
-      raise
+    dirs, files = self._filenames()
+    self._create_dirs(directory, dirs)
+    self._create_files(directory, files)
 
     return directory
 
@@ -141,14 +136,12 @@ class TarballArchive(Archive):
   Python's ZipFile class inherently buffers all reading.
   """
   def __init__(self, file):
-    self._temporary_path = None
     if isinstance(file, basestring):
       self.path = file
     else:
       f = tempfile.NamedTemporaryFile(prefix=ARCHIVE_TEMP_PREFIX, delete=False, dir=_archive_tempdir())
       f.write(file.read())
       self.path = f.name
-      self._temporary_path = f.name
       f.close()
     self.fh = tarfile.open(self.path)
 
@@ -165,23 +158,10 @@ class TarballArchive(Archive):
       dirs, files = self._filenames()
       self._create_dirs(directory, dirs)
       self._create_files(directory, files)
-    except Exception:
-      shutil.rmtree(directory, ignore_errors=True)
-      raise
     finally:
-      self._cleanup()
+      self.fh.close()
 
     return directory
-
-  def _cleanup(self):
-    try:
-      self.fh.close()
-    finally:
-      if self._temporary_path:
-        try:
-          os.remove(self._temporary_path)
-        except OSError:
-          pass
 
   def _filenames(self):
     """
@@ -228,15 +208,12 @@ class BZ2Archive(Archive):
     source_name = file if isinstance(file, basestring) else file.name
     source_name = os.path.basename(source_name)
     self.name = source_name[:-6] if source_name.lower().endswith('.bzip2') else source_name[:-4]
-    self._temporary_path = None
-
     if isinstance(file, basestring):
       self.path = file
     else:
       f = tempfile.NamedTemporaryFile(prefix=ARCHIVE_TEMP_PREFIX, delete=False, dir=_archive_tempdir())
       f.write(file.read())
       self.path = f.name
-      self._temporary_path = f.name
       f.close()
     self.fh = bz2.BZ2File(self.path)
 
@@ -251,23 +228,10 @@ class BZ2Archive(Archive):
     try:
       files = [self.name]
       self._create_files(directory, files)
-    except Exception:
-      shutil.rmtree(directory, ignore_errors=True)
-      raise
     finally:
-      self._cleanup()
+      self.fh.close()
 
     return directory
-
-  def _cleanup(self):
-    try:
-      self.fh.close()
-    finally:
-      if self._temporary_path:
-        try:
-          os.remove(self._temporary_path)
-        except OSError:
-          pass
 
   def _create_files(self, basepath, files=[]):
     """

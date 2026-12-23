@@ -17,7 +17,6 @@
 
 import os
 import re
-import sys
 import time
 import shutil
 import logging
@@ -44,7 +43,6 @@ except ImportError:
 LOG = logging.getLogger(__name__)
 
 LOCK_FILE_NAME = TEMP_CLEANUP_LOCK_NAME
-SERVER_COMMANDS = ('runserver', 'rungunicornserver', 'runcpserver')
 DJANGO_UPLOAD_PATTERN = re.compile(r'^tmp.*\.upload(?:\..+)?$')
 INDEXER_STAGING_PATTERN = re.compile(
   r'^(?:%s)?[^/]+_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[^/]*;.*\.csv$'
@@ -52,9 +50,6 @@ INDEXER_STAGING_PATTERN = re.compile(
   re.IGNORECASE,
 )
 ARCHIVE_PART_PATTERN = re.compile(r'^(?P<upload_id>[A-Za-z0-9-]+)_(?P<part_index>\d+)$')
-
-_service = None
-_service_guard = threading.Lock()
 
 
 def _cutoff(ttl_hours):
@@ -568,92 +563,3 @@ def run_cleanup_loop(
       break
 
   LOG.info('Hue temporary cleanup worker stopped')
-
-
-class TempCleanupService(object):
-  def __init__(
-    self,
-    interval_seconds,
-    ttl_hours,
-    dry_run,
-    clean_legacy,
-    clean_legacy_archive=False,
-    lock_path=None,
-  ):
-    self.interval_seconds = interval_seconds
-    self.ttl_hours = ttl_hours
-    self.dry_run = dry_run
-    self.clean_legacy = clean_legacy
-    self.clean_legacy_archive = clean_legacy_archive
-    self.lock_path = lock_path or os.path.join(tempfile.gettempdir(), LOCK_FILE_NAME)
-    self._stop_event = threading.Event()
-    self._thread = None
-
-  def start(self):
-    if self._thread is not None:
-      return
-    self._thread = threading.Thread(target=self._run, name='hue-temp-cleanup', daemon=True)
-    self._thread.start()
-    LOG.info(
-      'Hue temporary cleanup started (interval=%ss, ttl=%sh, dry_run=%s)',
-      self.interval_seconds,
-      self.ttl_hours,
-      self.dry_run,
-    )
-
-  def is_alive(self):
-    return self._thread is not None and self._thread.is_alive()
-
-  def stop(self):
-    self._stop_event.set()
-
-  def _run(self):
-    while not self._stop_event.is_set():
-      self._run_once()
-      if self._stop_event.wait(self.interval_seconds):
-        break
-
-  def _run_once(self):
-    try:
-      run_cleanup_locked(
-        ttl_hours=self.ttl_hours,
-        dry_run=self.dry_run,
-        clean_legacy=self.clean_legacy,
-        clean_legacy_archive=self.clean_legacy_archive,
-        lock_path=self.lock_path,
-      )
-    except Exception as error:
-      LOG.warning('Hue temporary cleanup failed: %s', error)
-
-
-def is_server_process(argv=None):
-  argv = sys.argv if argv is None else argv
-  if len(argv) < 2:
-    return False
-  return os.path.basename(argv[1]) in SERVER_COMMANDS
-
-
-def start_temp_cleanup_service():
-  global _service
-
-  if not TEMP_CLEANUP.ENABLED.get() or not TEMP_CLEANUP.IN_PROCESS.get():
-    return None
-
-  with _service_guard:
-    if _service is not None and _service.is_alive():
-      return _service
-    _service = TempCleanupService(
-      interval_seconds=TEMP_CLEANUP.INTERVAL_SECONDS.get(),
-      ttl_hours=TEMP_CLEANUP.TTL_HOURS.get(),
-      dry_run=TEMP_CLEANUP.DRY_RUN.get(),
-      clean_legacy=TEMP_CLEANUP.CLEAN_LEGACY_MAKO_DIRS.get(),
-      clean_legacy_archive=TEMP_CLEANUP.CLEAN_LEGACY_ARCHIVE_DIRS.get(),
-    )
-    _service.start()
-    return _service
-
-
-def start_if_server_process(argv=None):
-  if not is_server_process(argv):
-    return None
-  return start_temp_cleanup_service()

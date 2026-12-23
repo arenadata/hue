@@ -20,6 +20,8 @@ import time
 import threading
 import subprocess
 from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from django.core.management import call_command
@@ -42,6 +44,30 @@ def _make_mako_dir(path, with_data=False):
   (module / 'login.mako.py').write_text('# compiled mako module\n')
   if with_data:
     (module / 'data.csv').write_text('col\n')
+
+
+def test_gunicorn_exit_keeps_shared_tls_key(tmp_path, monkeypatch):
+  from desktop.management.commands import rungunicornserver as server
+
+  source = tmp_path / 'server.key'
+  source.write_bytes(b'encrypted')
+  monkeypatch.setenv('HUE_CONF_DIR', str(tmp_path))
+  monkeypatch.setenv('HUE_SSL_PASSWORD', 'test')
+  monkeypatch.setattr(server, 'PID_FILE', None)
+  monkeypatch.setattr(server.conf.SSL_CERTIFICATE, 'get', lambda: 'server.crt')
+  monkeypatch.setattr(server.conf.SSL_PRIVATE_KEY, 'get', lambda: str(source))
+  options = {'bind': '127.0.0.1:0'}
+  with patch.object(server, 'crypto') as crypto:
+    crypto.dump_privatekey.return_value = b'decrypted'
+    server.argprocessing([], options)
+
+  with patch.object(server, 'StandaloneApplication') as app:
+    app.return_value.run.side_effect = SystemExit(0)
+    with pytest.raises(SystemExit):
+      server.rungunicornserver([], options)
+
+  assert Path(options['ssl_keyfile']).read_bytes() == b'decrypted'
+  assert source.read_bytes() == b'encrypted'
 
 
 def test_cleanup_mako_dirs_removes_only_dead_processes(tmp_path):
@@ -283,14 +309,6 @@ def test_archive_symlinks_are_unlinked_without_following(tmp_path):
   assert target.exists()
 
 
-def test_is_server_process():
-  assert temp_cleanup.is_server_process(['hue', 'runserver'])
-  assert temp_cleanup.is_server_process(['hue', 'rungunicornserver'])
-  assert temp_cleanup.is_server_process(['hue', 'runcpserver'])
-  assert not temp_cleanup.is_server_process(['hue', 'migrate'])
-  assert not temp_cleanup.is_server_process(['hue'])
-
-
 @pytest.mark.skipif(temp_cleanup.fcntl is None, reason='fcntl is unavailable on this platform')
 def test_run_cleanup_locked_skips_when_lock_is_held(tmp_path, monkeypatch):
   calls = []
@@ -359,16 +377,6 @@ def test_run_cleanup_loop_runs_until_stop(monkeypatch):
 @pytest.mark.skipif(temp_cleanup.fcntl is None, reason='fcntl is unavailable on this platform')
 def test_run_cleanup_locked_skips_when_lock_cannot_be_opened():
   assert temp_cleanup.run_cleanup_locked(lock_path='/nonexistent/hue-temp-cleanup.lock') is None
-
-
-def test_in_process_is_disabled_by_default():
-  enabled = TEMP_CLEANUP.ENABLED.set_for_testing(True)
-  in_process = TEMP_CLEANUP.IN_PROCESS.set_for_testing(False)
-  try:
-    assert temp_cleanup.start_if_server_process(['hue', 'rungunicornserver']) is None
-  finally:
-    in_process()
-    enabled()
 
 
 def test_cleanup_archive_tempdir_keeps_active_chunk_group(tmp_path):
@@ -571,14 +579,22 @@ def test_dry_run_does_not_delete_new_categories(tmp_path):
   assert old_config.exists()
 
 
-def test_loop_command_exits_when_disabled():
-  enabled = TEMP_CLEANUP.ENABLED.set_for_testing(False)
+@pytest.mark.parametrize('args', [(), ('--loop',)])
+def test_command_exits_when_disabled_by_default(args, monkeypatch):
+  from desktop.management.commands import temp_cleanup as command
+
+  def unexpected_cleanup(**kwargs):
+    pytest.fail('Cleanup ran without explicit opt-in')
+
+  monkeypatch.setattr(command, 'run_cleanup_locked', unexpected_cleanup)
+  monkeypatch.setattr(command, 'run_cleanup_loop', unexpected_cleanup)
+  restore = TEMP_CLEANUP.ENABLED.set_for_testing(present=False)
   try:
     output = StringIO()
-    call_command('temp_cleanup', '--loop', stdout=output)
+    call_command('temp_cleanup', *args, stdout=output)
     assert 'disabled' in output.getvalue().lower()
   finally:
-    enabled()
+    restore()
 
 
 def test_zombie_process_is_not_alive():

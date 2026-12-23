@@ -19,7 +19,7 @@ import os
 import uuid
 
 from filebrowser.conf import ARCHIVE_UPLOAD_TEMPDIR
-from filebrowser.utils import cleanup_upload_chunks, generate_chunks
+from filebrowser.utils import generate_chunks
 
 
 def _write_parts(upload_id, total_parts, size=1024):
@@ -34,16 +34,18 @@ def _part_paths(upload_id, total_parts):
   return [os.path.join(ARCHIVE_UPLOAD_TEMPDIR.get(), '%s_%d' % (upload_id, index)) for index in range(total_parts)]
 
 
-def test_cleanup_upload_chunks_removes_all_parts():
+def test_generate_chunks_removes_parts_after_success(tmp_path, monkeypatch):
+  monkeypatch.setattr(ARCHIVE_UPLOAD_TEMPDIR, 'get', lambda: str(tmp_path))
   upload_id = str(uuid.uuid4())
   _write_parts(upload_id, 2)
 
-  cleanup_upload_chunks(upload_id, 2)
+  assert b''.join(chunk.read() for chunk, _ in generate_chunks(upload_id, 2)) == b'x' * 2048
 
   assert not any(os.path.exists(path) for path in _part_paths(upload_id, 2))
 
 
-def test_generate_chunks_cleans_parts_when_consumer_closes_early():
+def test_generate_chunks_keeps_parts_when_consumer_closes_early(tmp_path, monkeypatch):
+  monkeypatch.setattr(ARCHIVE_UPLOAD_TEMPDIR, 'get', lambda: str(tmp_path))
   upload_id = str(uuid.uuid4())
   _write_parts(upload_id, 2, size=1024 * 1024 + 1)
 
@@ -51,4 +53,4 @@ def test_generate_chunks_cleans_parts_when_consumer_closes_early():
   next(generator)
   generator.close()
 
-  assert not any(os.path.exists(path) for path in _part_paths(upload_id, 2))
+  assert all(os.path.exists(path) for path in _part_paths(upload_id, 2))

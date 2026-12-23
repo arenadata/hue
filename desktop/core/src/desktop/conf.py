@@ -2271,12 +2271,6 @@ TEMP_CLEANUP = ConfigSection(
       type=coerce_bool,
       help=_('Enable automatic cleanup of stale Hue temporary files and directories.')
     ),
-    IN_PROCESS=Config(
-      key='in_process',
-      default=False,
-      type=coerce_bool,
-      help=_('Run the cleanup thread inside Hue web processes. Disable when the dedicated temp_cleanup worker is used.')
-    ),
     INTERVAL_SECONDS=Config(
       key='interval_seconds',
       default=3600,

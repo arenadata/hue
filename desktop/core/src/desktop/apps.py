@@ -21,7 +21,3 @@ from django.apps import AppConfig
 class DesktopConfig(AppConfig):
   name = 'desktop'
   verbose_name = 'Hue Desktop'
-
-  def ready(self):
-    from desktop.lib.temp_cleanup import start_if_server_process
-    start_if_server_process()
