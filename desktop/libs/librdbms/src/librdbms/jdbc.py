@@ -34,16 +34,20 @@ try:
 except Exception:
   LOG.warning('Failed to import py4j')
 
-# The URL grammars the ssl parameters are written for: the session variables of the Hive2
-# family, joined with ';', and the query of the MySQL protocol, joined with '&'. A URL of
+# The URL grammars the ssl parameters are written for. The session variables of the Hive2
+# family are joined with ';', and the driver decodes the path of the URL before it splits them,
+# so their values travel percent-encoded and a semicolon cannot travel at all. The query of the
+# MySQL protocol is joined with '&' and its two drivers read it differently: the MySQL driver
+# decodes the values, the MariaDB driver takes them as they are and knows no fragment. A URL of
 # another driver is handed over as it is: its TLS travels in its own parameters.
 JDBC_SSL_HIVE2_PREFIXES = ('jdbc:hive2://', 'jdbc:kyuubi://', 'jdbc:impala://')
 JDBC_SSL_MYSQL_PREFIX = 'jdbc:mysql://'
+JDBC_SSL_MARIADB_PREFIX = 'jdbc:mariadb://'
 _SSL_PASSWORD_WARNED = [False]
+# The value of the password runs to the next ampersand, a blank or the end: the longest run a
+# driver of the three families puts there, so the mask never stops inside a value.
 
 
-# The value of the password runs to the next separator of its grammar: a semicolon for the
-# session variables of the hive2 family, an ampersand for the query of the MySQL protocol.
 def _key_of_the_mask(key):
   """The key as a driver may echo it: every letter plain or percent-encoded."""
   def encoded(code):
@@ -70,9 +74,13 @@ _MYSQL_SSL_KEYS = (
     'sslmode', 'usessl', 'requiressl', 'verifyservercertificate',
     'trustcertificatekeystoreurl', 'trustcertificatekeystorepassword',
 )
-# The driver decodes the path of the URL before it splits the session variables, so any
-# character travels percent-encoded but the semicolon, and a blank would cut the mask.
+# The driver takes the names of the MySQL driver as aliases of trustStore and its password.
+_MARIADB_SSL_KEYS = (
+    'sslmode', 'usessl', 'serversslcert', 'truststore', 'truststorepassword',
+    'trustcertificatekeystoreurl', 'trustcertificatekeystorepassword',
+)
 _HIVE2_FORBIDDEN_RE = re.compile(r'[;\s]')
+_MARIADB_FORBIDDEN_RE = re.compile(r'[&\s]')
 _HIVE2_AUTHORITY_END = '/;?#'
 
 
@@ -81,23 +89,6 @@ def mask_ssl_secrets(message):
   the deployment with it."""
   # The key stays as the driver wrote it, the value goes.
   return _SSL_SECRET_RE.sub(lambda m: m.group(0)[:m.group(0).index('=')] + '=***', message)
-
-
-class _MaskTheTruststorePassword(logging.Filter):
-  """py4j logs every command it sends at DEBUG, the URL of a connection with the password of
-  the truststore among them: the record is masked before a handler sees it."""
-
-  def filter(self, record):
-    message = record.getMessage()
-    masked = mask_ssl_secrets(message)
-    if masked != message:
-      record.msg = masked
-      record.args = ()
-    return True
-
-
-# A filter of a logger sees the records of that logger only, and py4j logs on this one.
-logging.getLogger('py4j.java_gateway').addFilter(_MaskTheTruststorePassword())
 
 
 class _MaskTheTruststorePassword(logging.Filter):
@@ -131,6 +122,11 @@ def _hive2_has_ssl(session):
   return any(part.split('=', 1)[0].strip().lower() in _HIVE2_SSL_KEYS for part in unquote(session).split(';')[1:])
 
 
+def _mariadb_has_ssl(query):
+  # The driver decodes nothing and keeps a blank in the name of a key: the key is read as written.
+  return any(part.partition('=')[0].lower() in _MARIADB_SSL_KEYS for part in query.split('&'))
+
+
 def _check_hive2_value(value, what):
   if _HIVE2_FORBIDDEN_RE.search(value):
     # The password is not named in the error.
@@ -139,6 +135,16 @@ def _check_hive2_value(value, what):
         'cannot carry it: the driver decodes the value before it splits the session variables, so '
         'the URL of the engine is not built'
         % (what, 'sslTrustStore' if what == 'cacerts' else 'trustStorePassword')
+    )
+
+
+def _check_mariadb_value(value, what):
+  if _MARIADB_FORBIDDEN_RE.search(value):
+    # The password is not named in the error.
+    raise ValueError(
+        'The %s of [librdbms] [[ssl]] carries an ampersand or whitespace, and %s of the MariaDB driver '
+        'cannot carry it: the driver takes the value as it is written, so the URL of the engine is '
+        'not built' % (what, 'trustStore' if what == 'cacerts' else 'trustStorePassword')
     )
 
 
@@ -154,7 +160,8 @@ def _hive2_params(cacerts, password):
 
 
 def _hive2_with_path(session):
-  # A session variable right after the authority lands in the authority: the driver refuses it.
+  """The session part of a hive2 URL with a path: a session variable written right after the
+  authority lands in the authority, and the driver refuses the URL."""
   prefix_end = session.index('//') + 2
   end = len(session)
   for mark in _HIVE2_AUTHORITY_END:
@@ -166,13 +173,76 @@ def _hive2_with_path(session):
   return session[:end] + '/' + session[end:]
 
 
+def _mysql_params(cacerts, password):
+  params = 'sslMode=VERIFY_CA'
+  if cacerts:
+    params += '&trustCertificateKeyStoreUrl=file:%s' % quote(cacerts)
+    if password:
+      params += '&trustCertificateKeyStorePassword=%s' % quote(password, safe='')
+  return params
+
+
+def _mariadb_params(cacerts, password):
+  params = 'sslMode=VERIFY_CA'
+  if cacerts:
+    _check_mariadb_value(cacerts, 'cacerts')
+    params += '&trustStore=%s' % cacerts
+    if password:
+      _check_mariadb_value(password, 'password')
+      params += '&trustStorePassword=%s' % password
+  return params
+
+
+def _ssl_url_hive2(url):
+  cut = min((p for p in (url.find('?'), url.find('#')) if p >= 0), default=len(url))
+  session, tail = url[:cut], url[cut:]
+  if _hive2_has_ssl(session):
+    return url
+  return _hive2_with_path(session) + _hive2_params(*_truststore()) + tail
+
+
+def _ssl_url_mysql(url):
+  query_start = url.find('?')
+  fragment_start = url.find('#')
+  if query_start >= 0 and fragment_start >= 0 and query_start > fragment_start:
+    # A fragment before the query is not a grammar the driver speaks: its query would not be
+    # read, and the TLS would be lost in silence.
+    raise ValueError(
+        'The URL of the engine puts a fragment before its query, and the MySQL driver does not '
+        'read it: the ssl parameters of [librdbms] [[ssl]] are not written and the URL of the '
+        'engine is not built'
+    )
+  query_end = fragment_start if fragment_start >= 0 else len(url)
+  query = url[query_start + 1:query_end] if query_start >= 0 else ''
+  if any(key.lower() in _MYSQL_SSL_KEYS for key, _ in parse_qsl(query, keep_blank_values=True)):
+    return url
+  params = _mysql_params(*_truststore())
+  if query_start < 0:
+    at = fragment_start if fragment_start >= 0 else len(url)
+    return url[:at] + '?' + params + url[at:]
+  return url[:query_start + 1] + (query + '&' if query else '') + params + url[query_end:]
+
+
+def _ssl_url_mariadb(url):
+  # Everything after the first '?' is the query, to the end of the URL: the driver knows no
+  # fragment, and it decodes nothing.
+  query_start = url.find('?')
+  query = url[query_start + 1:] if query_start >= 0 else ''
+  if _mariadb_has_ssl(query):
+    return url
+  params = _mariadb_params(*_truststore())
+  if query_start < 0:
+    return url + '?' + params
+  return url + ('&' if query else '') + params
+
+
 def _query_separator(url):
   """What joins one more parameter to the query of a URL of the MySQL protocol."""
   query_start = url.find('?')
   if query_start < 0:
     return '?'
   # An empty query, a `?` and nothing after it, needs no ampersand. A `?` of a value does
-  # not count: a driver may pass a value as it is written.
+  # not count: the MariaDB driver passes a value as it is written.
   return '' if query_start == len(url) - 1 else '&'
 
 
@@ -187,6 +257,15 @@ def _with_impersonation(url, impersonation_property, impersonation_user):
     cut = len(url) if cut < 0 else cut
     param = '{}={}'.format(impersonation_property, quote(impersonation_user, safe=''))
     return url[:cut] + _query_separator(url[:cut]) + param + url[cut:]
+  if url.startswith(JDBC_SSL_MARIADB_PREFIX):
+    # The driver decodes nothing: an ampersand in the name would be one more parameter, and a
+    # blank would cut the mask. The name is not repeated in the error.
+    if _MARIADB_FORBIDDEN_RE.search(impersonation_user):
+      raise ValueError(
+          'The name of the user carries an ampersand or whitespace, and the impersonation parameter of '
+          'the MariaDB driver cannot carry it: the URL of the engine is not built'
+      )
+    return url + _query_separator(url) + '{}={}'.format(impersonation_property, impersonation_user)
   # Any other driver keeps what the interface always wrote.
   return url + session_variable
 
@@ -205,6 +284,8 @@ def _raise_masked(error):
 
 
 def _truststore():
+  """The truststore and its password of the section, the password dropped with a warning when
+  it has no truststore to open."""
   cacerts = SSL.CACERTS.get()
   password = SSL.PASSWORD.get()
   if password and not cacerts:
@@ -213,48 +294,19 @@ def _truststore():
   return cacerts, password
 
 
-def _mysql_params(cacerts, password):
-  params = 'sslMode=VERIFY_CA'
-  if cacerts:
-    params += '&trustCertificateKeyStoreUrl=file:%s' % quote(cacerts)
-    if password:
-      params += '&trustCertificateKeyStorePassword=%s' % quote(password, safe='')
-  return params
-
-
 def ssl_url(url):
   """The URL with the ssl parameters of [librdbms] [[ssl]] appended, when the section is
   enabled and the URL carries no ssl parameters of its own. A URL of another driver, and one
-  that opts out, is returned as it is. Raises ValueError when a value of the section cannot
-  travel in the URL of the driver."""
+  that opts out, is returned as it is. Raises ValueError when the section holds a value the
+  grammar of the driver cannot carry."""
   if not SSL.ENABLED.get():
     return url
   if url.startswith(JDBC_SSL_HIVE2_PREFIXES):
-    cut = min((p for p in (url.find('?'), url.find('#')) if p >= 0), default=len(url))
-    session, tail = url[:cut], url[cut:]
-    if _hive2_has_ssl(session):
-      return url
-    return _hive2_with_path(session) + _hive2_params(*_truststore()) + tail
+    return _ssl_url_hive2(url)
   if url.startswith(JDBC_SSL_MYSQL_PREFIX):
-    query_start = url.find('?')
-    fragment_start = url.find('#')
-    query_end = fragment_start if fragment_start >= 0 else len(url)
-    query = url[query_start + 1:query_end] if query_start >= 0 else ''
-    if any(key.lower() in _MYSQL_SSL_KEYS for key, _ in parse_qsl(query, keep_blank_values=True)):
-      return url
-    if query_start >= 0 and fragment_start >= 0 and query_start > fragment_start:
-      # A fragment before the query is not a grammar the driver speaks: its query would not be
-      # read, and the TLS would be lost in silence.
-      raise ValueError(
-          'The URL of the engine puts a fragment before its query, and the MySQL driver does not '
-          'read it: the ssl parameters of [librdbms] [[ssl]] are not written and the URL of the '
-          'engine is not built'
-      )
-    params = _mysql_params(*_truststore())
-    if query_start < 0:
-      at = fragment_start if fragment_start >= 0 else len(url)
-      return url[:at] + '?' + params + url[at:]
-    return url[:query_start + 1] + (query + '&' if query else '') + params + url[query_end:]
+    return _ssl_url_mysql(url)
+  if url.startswith(JDBC_SSL_MARIADB_PREFIX):
+    return _ssl_url_mariadb(url)
   return url
 
 
@@ -291,7 +343,8 @@ class Jdbc(object):
     if 'py4j' not in sys.modules:
       raise Exception('Required py4j module is not imported.')
 
-    # Built and checked before the gateway starts: a refused value leaves no JVM behind.
+    # Built and checked before the JVM starts: a value the section cannot carry raises here and
+    # leaves no gateway behind.
     self.db_url = ssl_url(url)
     if impersonation_property and impersonation_user:
       self.db_url = _with_impersonation(self.db_url, impersonation_property, impersonation_user)

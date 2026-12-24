@@ -147,11 +147,13 @@ SSL = ConfigSection(
   help=_t('TLS for the connections of the JDBC interface: the parameters of the driver are appended to every '
           'JDBC URL that carries no ssl parameters of its own. Three families: jdbc:hive2://, jdbc:kyuubi:// and '
           'jdbc:impala:// get ssl=true, sslTrustStore and trustStorePassword. jdbc:mysql:// gets sslMode=VERIFY_CA, '
-          'trustCertificateKeyStoreUrl and trustCertificateKeyStorePassword. The truststore has to be a '
-          'JKS file. An empty cacerts verifies the engines against the truststore of the JVM. For the first '
-          'family cacerts and password cannot hold a semicolon or whitespace: its driver cannot carry it. '
-          'With the section off, unless the URL carries its own TLS settings, the MySQL driver still '
-          'encrypts a connection the server offers TLS for and verifies nothing.'),
+          'trustCertificateKeyStoreUrl and trustCertificateKeyStorePassword. jdbc:mariadb:// gets '
+          'sslMode=VERIFY_CA, trustStore and trustStorePassword. The truststore has to be a JKS file. An '
+          'empty cacerts verifies the engines against the truststore of the JVM. For the first family '
+          'cacerts and password cannot hold a semicolon or whitespace, and for jdbc:mariadb:// an ampersand or '
+          'whitespace: their drivers cannot carry it. With the section off, unless the URL carries its own TLS '
+          'settings, the MySQL driver still encrypts a connection the server offers TLS for and verifies '
+          'nothing, and the MariaDB driver speaks plaintext.'),
   members=dict(
     ENABLED=Config(
       key="enabled",

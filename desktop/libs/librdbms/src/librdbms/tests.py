@@ -149,8 +149,37 @@ class TestJdbcSslParams(object):
     url = 'jdbc:mysql://starrocks.analytics.svc:9030/db?useSSL=false'
     assert ssl_url(url) == url
 
+  def test_a_mariadb_url_gets_verify_ca_with_the_truststore(self):
+    # The MariaDB driver reaches a StarRocks FE that authenticates by Kerberos: its names of the
+    # truststore and the password are its own.
+    assert ssl_url('jdbc:mariadb://starrocks.analytics.svc:9030/') == (
+        'jdbc:mariadb://starrocks.analytics.svc:9030/'
+        '?sslMode=VERIFY_CA&trustStore=/mnt/secrets/tls/truststore.jks&trustStorePassword=s3cret'
+    )
+
+  def test_a_mariadb_url_with_a_query_gets_an_ampersand(self):
+    assert ssl_url('jdbc:mariadb://starrocks.analytics.svc:9030/db?useUnicode=true') == (
+        'jdbc:mariadb://starrocks.analytics.svc:9030/db?useUnicode=true'
+        '&sslMode=VERIFY_CA&trustStore=/mnt/secrets/tls/truststore.jks&trustStorePassword=s3cret'
+    )
+
+  def test_a_mariadb_url_with_sslmode_of_its_own_is_not_touched(self):
+    url = 'jdbc:mariadb://starrocks.analytics.svc:9030/db?sslMode=TRUST'
+    assert ssl_url(url) == url
+
+  def test_a_mariadb_connection_error_masks_the_truststore_password(self):
+    with patch.object(librdbms.jdbc, 'JavaGateway'):
+      j = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://h:9030/?trustStorePassword=ab;cd#e&useUnicode=true', 'u', 'p')
+      j.gateway.jvm.java.sql.DriverManager.getConnection.side_effect = Exception(
+          'could not open SSL connection to ' + j.db_url
+      )
+      import pytest
+      with pytest.raises(Exception) as e:
+        j.connect()
+    assert 'ab;cd#e' not in str(e.value)
+    assert 'trustStorePassword=***&useUnicode=true' in str(e.value)
+
   def test_the_hive2_values_are_percent_encoded(self):
-    import pytest
     # The driver decodes the path of the URL before it splits the session variables: every
     # character travels percent-encoded, and a raw percent would break the URI.
     finish_cacerts = librdbms.conf.SSL.CACERTS.set_for_testing('/tls/my-store/tru%st.jks')
@@ -194,11 +223,6 @@ class TestJdbcSslParams(object):
       finish_password()
     assert 'sec' not in str(e.value)
 
-  def test_a_hive2_key_the_driver_decodes_is_an_opt_out(self):
-    # The driver decodes the path before it splits the session variables: `s%73l` is ssl.
-    url = 'jdbc:hive2://kyuubi.analytics.svc:10009/default;s%73l=false'
-    assert ssl_url(url) == url
-
   def test_a_hive2_truststore_path_with_a_separator_is_refused(self):
     finish_cacerts = librdbms.conf.SSL.CACERTS.set_for_testing('/tls;store/trust.jks')
     import pytest
@@ -217,15 +241,25 @@ class TestJdbcSslParams(object):
     url = 'jdbc:mysql://starrocks.analytics.svc:9030/?trustCertificateKeyStoreUrl=file:/own/trust.jks'
     assert ssl_url(url) == url
 
+  def test_a_mariadb_url_with_a_truststore_of_its_own_is_not_touched(self):
+    for tail in ('trustStore=/own/trust.jks', 'serverSslCert=/own/ca.pem', 'useSsl=false'):
+      url = 'jdbc:mariadb://starrocks.analytics.svc:9030/?' + tail
+      assert ssl_url(url) == url
+
   def test_a_url_with_a_password_of_its_own_is_not_touched(self):
     # A truststore password of its own means the TLS of the engine is configured in the URL.
     for url in (
         'jdbc:hive2://kyuubi.analytics.svc:10009/default;trustStorePassword=own',
         'jdbc:mysql://starrocks.analytics.svc:9030/?trustCertificateKeyStorePassword=own',
+        'jdbc:mariadb://starrocks.analytics.svc:9030/?trustStorePassword=own',
     ):
       assert ssl_url(url) == url
 
   def test_a_url_with_an_empty_query_or_a_fragment_gets_the_parameters_in_their_place(self):
+    assert ssl_url('jdbc:mariadb://starrocks.analytics.svc:9030/?') == (
+        'jdbc:mariadb://starrocks.analytics.svc:9030/'
+        '?sslMode=VERIFY_CA&trustStore=/mnt/secrets/tls/truststore.jks&trustStorePassword=s3cret'
+    )
     assert ssl_url('jdbc:mysql://starrocks.analytics.svc:9030/#f') == (
         'jdbc:mysql://starrocks.analytics.svc:9030/'
         '?sslMode=VERIFY_CA&trustCertificateKeyStoreUrl=file:/mnt/secrets/tls/truststore.jks'
@@ -297,6 +331,9 @@ class TestJdbcSslParams(object):
     assert ssl_url('jdbc:mysql://starrocks.analytics.svc:9030/') == (
         'jdbc:mysql://starrocks.analytics.svc:9030/?sslMode=VERIFY_CA'
     )
+    assert ssl_url('jdbc:mariadb://starrocks.analytics.svc:9030/') == (
+        'jdbc:mariadb://starrocks.analytics.svc:9030/?sslMode=VERIFY_CA'
+    )
 
   def test_a_url_without_tls_stays_as_it_is_with_the_section_off(self):
     finish_enabled = librdbms.conf.SSL.ENABLED.set_for_testing(False)
@@ -304,6 +341,7 @@ class TestJdbcSslParams(object):
       for url in (
           'jdbc:hive2://kyuubi.analytics.svc:10009/default',
           'jdbc:mysql://starrocks.analytics.svc:9030/db?useUnicode=true',
+          'jdbc:mariadb://starrocks.analytics.svc:9030/db?useUnicode=true',
       ):
         assert ssl_url(url) == url
     finally:
@@ -322,10 +360,71 @@ class TestJdbcSslParams(object):
       finish_password()
       finish_cacerts()
 
+  def test_a_mariadb_key_the_driver_does_not_decode_is_no_opt_out(self):
+    # The MariaDB driver decodes nothing: `ssl%4Dode` is not sslMode, the TLS is still appended.
+    assert ssl_url('jdbc:mariadb://starrocks.analytics.svc:9030/?ssl%4Dode=DISABLED') == (
+        'jdbc:mariadb://starrocks.analytics.svc:9030/?ssl%4Dode=DISABLED'
+        '&sslMode=VERIFY_CA&trustStore=/mnt/secrets/tls/truststore.jks&trustStorePassword=s3cret'
+    )
+
+  def test_a_mariadb_key_with_a_blank_the_driver_keeps_is_no_opt_out(self):
+    # The driver keeps the blank in the name of the key and does not know the key.
+    assert ssl_url('jdbc:mariadb://starrocks.analytics.svc:9030/?sslMode =DISABLED') == (
+        'jdbc:mariadb://starrocks.analytics.svc:9030/?sslMode =DISABLED'
+        '&sslMode=VERIFY_CA&trustStore=/mnt/secrets/tls/truststore.jks&trustStorePassword=s3cret'
+    )
+
+  def test_a_hive2_key_the_driver_decodes_is_an_opt_out(self):
+    # The driver decodes the path before it splits the session variables: `s%73l` is ssl.
+    url = 'jdbc:hive2://kyuubi.analytics.svc:10009/default;s%73l=false'
+    assert ssl_url(url) == url
+
+  def test_a_mariadb_url_with_an_alias_of_the_truststore_is_not_touched(self):
+    # The driver takes the names of the MySQL driver as aliases of trustStore and its password.
+    for url in (
+        'jdbc:mariadb://starrocks.analytics.svc:9030/?trustCertificateKeyStoreUrl=file:/own/trust.jks',
+        'jdbc:mariadb://starrocks.analytics.svc:9030/?trustCertificateKeyStorePassword=own',
+    ):
+      assert ssl_url(url) == url
+
+  def test_the_mariadb_values_travel_as_they_are(self):
+    # The MariaDB driver splits the query on the ampersand and decodes nothing: a percent
+    # escape would reach the truststore and its password as written.
+    finish_cacerts = librdbms.conf.SSL.CACERTS.set_for_testing('/tls-store/tru%st.jks')
+    finish_password = librdbms.conf.SSL.PASSWORD.set_for_testing('p=;#%+?')
+    try:
+      assert ssl_url('jdbc:mariadb://starrocks.analytics.svc:9030/') == (
+          'jdbc:mariadb://starrocks.analytics.svc:9030/'
+          '?sslMode=VERIFY_CA&trustStore=/tls-store/tru%st.jks&trustStorePassword=p=;#%+?'
+      )
+    finally:
+      finish_password()
+      finish_cacerts()
+
+  def test_a_mariadb_value_with_an_ampersand_or_a_blank_is_refused(self):
+    # The ampersand separates the parameters and a blank would cut the mask.
+    import pytest
+    for key, value in (('CACERTS', '/tls&store/trust.jks'), ('PASSWORD', 'sec ret')):
+      finish = getattr(librdbms.conf.SSL, key).set_for_testing(value)
+      try:
+        with pytest.raises(ValueError) as e:
+          ssl_url('jdbc:mariadb://starrocks.analytics.svc:9030/')
+      finally:
+        finish()
+      assert value not in str(e.value)
+      assert key == 'CACERTS' or 'trustStorePassword' in str(e.value)
+
+  def test_a_mariadb_url_with_a_hash_gets_the_parameters_at_its_end(self):
+    # The MariaDB driver knows no fragment: a hash is a character of the value before it.
+    assert ssl_url('jdbc:mariadb://starrocks.analytics.svc:9030/db#f') == (
+        'jdbc:mariadb://starrocks.analytics.svc:9030/db#f'
+        '?sslMode=VERIFY_CA&trustStore=/mnt/secrets/tls/truststore.jks&trustStorePassword=s3cret'
+    )
+
   def test_a_refused_value_starts_no_gateway(self):
     # The URL is built and checked before the JVM starts: a refused value leaves no gateway.
-    import pytest
     finish_password = librdbms.conf.SSL.PASSWORD.set_for_testing('sec;ret')
+    import pytest
     try:
       with patch.object(librdbms.jdbc, 'JavaGateway') as gateway:
         with pytest.raises(ValueError):
@@ -338,24 +437,46 @@ class TestJdbcSslParams(object):
     # The impersonation is one more parameter of the URL: it must not run into the value of
     # the truststore password.
     with patch.object(librdbms.jdbc, 'JavaGateway'):
+      k = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://starrocks.analytics.svc:9030/db?sslMode=VERIFY_CA', 'bob', 'p',
+               impersonation_property='hive.server2.proxy.user', impersonation_user='bob')
       j = Jdbc('com.mysql.cj.jdbc.Driver', 'jdbc:mysql://starrocks.analytics.svc:9030/db', 'bob', 'p',
+               impersonation_property='hive.server2.proxy.user', impersonation_user='bob')
+      m = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://starrocks.analytics.svc:9030/db', 'bob', 'p',
                impersonation_property='hive.server2.proxy.user', impersonation_user='bob')
       h = Jdbc('org.apache.kyuubi.jdbc.KyuubiHiveDriver', 'jdbc:hive2://kyuubi.analytics.svc:10009/default', 'bob', 'p',
                impersonation_property='hive.server2.proxy.user', impersonation_user='bob')
     assert j.db_url == ('jdbc:mysql://starrocks.analytics.svc:9030/db?sslMode=VERIFY_CA'
                         '&trustCertificateKeyStoreUrl=file:/mnt/secrets/tls/truststore.jks'
                         '&trustCertificateKeyStorePassword=s3cret&hive.server2.proxy.user=bob')
+    assert m.db_url == ('jdbc:mariadb://starrocks.analytics.svc:9030/db?sslMode=VERIFY_CA'
+                        '&trustStore=/mnt/secrets/tls/truststore.jks&trustStorePassword=s3cret&hive.server2.proxy.user=bob')
+    assert k.db_url == ('jdbc:mariadb://starrocks.analytics.svc:9030/db?sslMode=VERIFY_CA&hive.server2.proxy.user=bob')
     assert h.db_url == ('jdbc:hive2://kyuubi.analytics.svc:10009/default;ssl=true'
                         ';sslTrustStore=/mnt/secrets/tls/truststore.jks;trustStorePassword=s3cret;hive.server2.proxy.user=bob;')
 
   def test_impersonation_is_a_session_variable_before_the_query_of_a_hive2_url(self):
     with patch.object(librdbms.jdbc, 'JavaGateway'):
       a = Jdbc('org.apache.kyuubi.jdbc.KyuubiHiveDriver', 'jdbc:hive2://kyuubi.analytics.svc:10009/default?conf=x',
-               'bob', 'p', impersonation_property='hive.server2.proxy.user', impersonation_user='bob')
+               'bob', 'p',
+               impersonation_property='hive.server2.proxy.user', impersonation_user='bob')
       b = Jdbc('org.apache.kyuubi.jdbc.KyuubiHiveDriver', 'jdbc:hive2://kyuubi.analytics.svc:10009/default#kyuubi.engine.profile=trino',
-               'bob', 'p', impersonation_property='hive.server2.proxy.user', impersonation_user='bob')
+               'bob', 'p',
+               impersonation_property='hive.server2.proxy.user', impersonation_user='bob')
     assert a.db_url.endswith(';trustStorePassword=s3cret;hive.server2.proxy.user=bob;?conf=x')
     assert b.db_url.endswith(';hive.server2.proxy.user=bob;#kyuubi.engine.profile=trino')
+
+  def test_impersonation_of_a_mariadb_user_the_query_cannot_carry_is_refused(self):
+    # The MariaDB driver decodes nothing: an ampersand in the name would be one more parameter,
+    # a blank would cut the mask. The URL is refused before any gateway starts.
+    import pytest
+    for user in ('a&b', 'a b'):
+      with patch.object(librdbms.jdbc, 'JavaGateway') as gateway:
+        with pytest.raises(ValueError) as e:
+          Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://starrocks.analytics.svc:9030/db', user, 'p',
+               impersonation_property='hive.server2.proxy.user', impersonation_user=user)
+      # The error names no value (the words of the message are not the name of the user).
+      assert '=%s' % user not in str(e.value)
+      gateway.launch_gateway.assert_not_called()
 
   def test_impersonation_of_another_driver_is_written_as_it_always_was(self):
     with patch.object(librdbms.jdbc, 'JavaGateway'):
@@ -386,14 +507,14 @@ class TestJdbcSslParams(object):
   def test_an_error_of_the_close_masks_the_truststore_password(self):
     # A driver may echo its URL when a connection is closed, as it does when it is opened.
     with patch.object(librdbms.jdbc, 'JavaGateway'):
-      j = Jdbc('com.mysql.cj.jdbc.Driver', 'jdbc:mysql://h:9030/', 'u', 'p')
+      j = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://h:9030/', 'u', 'p')
       j.conn = j.gateway.jvm.java.sql.Connection
       j.conn.close.side_effect = Exception('could not close ' + j.db_url)
       import pytest
       with pytest.raises(Exception) as e:
         j.close()
     assert 's3cret' not in str(e.value)
-    assert 'trustCertificateKeyStorePassword=***' in str(e.value)
+    assert 'trustStorePassword=***' in str(e.value)
     assert j.conn is None
 
   def test_a_connection_error_masks_the_truststore_password(self):
@@ -472,19 +593,28 @@ class TestTheMaskOfTheTruststorePassword(object):
 
   def test_the_mask_covers_both_keys_and_their_whole_values(self):
     masked = mask_ssl_secrets('bad ;trustStorePassword=s3cret&x trustCertificateKeyStorePassword=p@ss word')
+    # The value stops at the ampersand of the grammar: what follows is not the password.
     assert masked == 'bad ;trustStorePassword=***&x trustCertificateKeyStorePassword=*** word'
 
   def test_the_mask_reads_the_keys_in_any_case(self):
-    masked = mask_ssl_secrets('at jdbc:mysql://h/?TrustCertificateKeyStorePassword=s3cret and trustcertificatekeystorepassword=s3cret')
-    assert masked == 'at jdbc:mysql://h/?TrustCertificateKeyStorePassword=*** and trustcertificatekeystorepassword=***'
+    # The MariaDB driver takes a property name in any case.
+    masked = mask_ssl_secrets('at jdbc:mariadb://h/?TrustSTorePassword=s3cret and truststorepassword=s3cret')
+    assert masked == 'at jdbc:mariadb://h/?TrustSTorePassword=*** and truststorepassword=***'
 
   def test_the_mask_reads_a_key_the_driver_decodes(self):
     # The MySQL driver decodes the key: a percent-encoded letter still names the password.
-    masked = mask_ssl_secrets('at jdbc:mysql://h/?trustCertificateKeyStorePass%77ord=s3cret&x')
-    assert masked == 'at jdbc:mysql://h/?trustCertificateKeyStorePass%77ord=***&x'
+    masked = mask_ssl_secrets('at jdbc:mysql://h/?trustCertificateKeyStorePass%77ord=s3cret&x trustSto%72ePassword=s3cret')
+    assert masked == 'at jdbc:mysql://h/?trustCertificateKeyStorePass%77ord=***&x trustSto%72ePassword=***'
+    masked = mask_ssl_secrets('trustStore%50assword=s3cret')
+    assert masked == 'trustStore%50assword=***'
     # A letter of either case, encoded from either case of the letter.
     masked = mask_ssl_secrets('trustCertificateKeyStore%70assword=s3cret and trustSto%72ePass%77ord=s3cret')
     assert masked == 'trustCertificateKeyStore%70assword=*** and trustSto%72ePass%77ord=***'
+
+  def test_the_mask_covers_a_mariadb_value_to_its_ampersand(self):
+    # A value of the MariaDB driver may hold a semicolon, a hash and an equals sign.
+    masked = mask_ssl_secrets('jdbc:mariadb://h/?trustStorePassword=ab;cd#e=f&useUnicode=true')
+    assert masked == 'jdbc:mariadb://h/?trustStorePassword=***&useUnicode=true'
 
   def test_a_url_of_another_driver_is_not_touched(self):
     url = 'jdbc:postgresql://host:5432/db'
@@ -516,6 +646,19 @@ class TestTheMaskOfTheTruststorePassword(object):
                impersonation_property='hive.server2.proxy.user', impersonation_user='bob')
     assert j.db_url == 'jdbc:mysql://h:9030/?hive.server2.proxy.user=bob'
 
+  def test_impersonation_after_a_value_that_ends_in_a_question_mark(self):
+    # The MariaDB driver passes a value as written: a password may end in `?`, and the query
+    # is not empty then.
+    finish_password = librdbms.conf.SSL.PASSWORD.set_for_testing('p=;#%+?')
+    try:
+      with patch.object(librdbms.jdbc, 'JavaGateway'):
+        m = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://h:9030/', 'bob', 'p',
+                 impersonation_property='hive.server2.proxy.user', impersonation_user='bob')
+    finally:
+      finish_password()
+    assert m.db_url == ('jdbc:mariadb://h:9030/?sslMode=VERIFY_CA&trustStore=/mnt/secrets/tls/truststore.jks'
+                        '&trustStorePassword=p=;#%+?&hive.server2.proxy.user=bob')
+
   def test_the_debug_log_of_py4j_carries_no_password(self):
     # py4j logs every command it sends at DEBUG, the URL of the connection among them.
     import logging
@@ -546,8 +689,8 @@ class TestTheMaskOfTheTruststorePassword(object):
     logger.setLevel(logging.DEBUG)
     logger.addHandler(other)
     try:
-      logger.debug('Sending command: c2 %s', 'xjdbc:mysql://h:9030/?trustCertificateKeyStorePassword=s3cret')
+      logger.debug('Sending command: c2 %s', 'xjdbc:mariadb://h:9030/?trustStorePassword=s3cret')
     finally:
       logger.removeHandler(other)
       logger.setLevel(old_level)
-    assert other.lines == ['Sending command: c2 xjdbc:mysql://h:9030/?trustCertificateKeyStorePassword=s3cret']
+    assert other.lines == ['Sending command: c2 xjdbc:mariadb://h:9030/?trustStorePassword=s3cret']
