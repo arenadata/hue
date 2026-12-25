@@ -20,6 +20,7 @@ import re
 import sys
 import logging
 from builtins import object, range
+from contextlib import contextmanager
 from urllib.parse import parse_qsl, quote, unquote
 
 from desktop.lib.i18n import force_unicode, smart_str
@@ -270,17 +271,41 @@ def _with_impersonation(url, impersonation_property, impersonation_user):
   return url + session_variable
 
 
-def _raise_masked(error):
+def _close_quietly(conn, message):
+  # Nothing in flight depends on it: an error of the close, an interrupt included, is logged.
+  try:
+    conn.close()
+  except BaseException:
+    LOG.warning(message)
+
+
+class CleanupError(Exception):
+  """A connection or a cursor of an operation that answered could not be closed. Not a refusal
+  of a credential, whatever words the driver uses: the error is shown as it is."""
+
+
+def _raise_masked(error, cls=Exception):
   """A driver that echoes its URL carries the truststore password of the deployment with it:
   the message is masked, and the original exception survives when nothing was masked (the TLS
   section is off)."""
   message = force_unicode(smart_str(error))
   masked = mask_ssl_secrets(message)
   if masked == message:
-    raise error
+    if cls is Exception:
+      raise error
+    raise cls(masked).with_traceback(sys.exc_info()[2]) from None
   # Raised inside the handler of the error of the driver: `from None` keeps the error, with its
   # plaintext, out of the chain a traceback printer prints.
-  raise Exception(masked).with_traceback(sys.exc_info()[2]) from None
+  raise cls(masked).with_traceback(sys.exc_info()[2]) from None
+
+
+def _close(resource):
+  """A connection or a cursor closed after an operation that answered. The error of the close is
+  masked as the errors of the driver are, and is a `CleanupError`: the operation did answer."""
+  try:
+    resource.close()
+  except Exception as e:
+    _raise_masked(e, CleanupError)
 
 
 def _truststore():
@@ -313,33 +338,56 @@ def ssl_url(url):
 def query_and_fetch(db, statement, n=None):
   data = None
   try:
-    db.connect()
-    curs = db.cursor()
+    # A connection for this operation alone, closed with it: two operations of one user never
+    # share one, and none closes the connection of another.
+    with db.connection() as conn:
+      curs = Cursor(conn)
 
-    try:
-      if curs.execute(statement):
-        data = curs.fetchmany(n)
-      meta = curs.description
+      try:
+        if curs.execute(statement):
+          data = curs.fetchmany(n)
+        meta = curs.description
+      except BaseException:
+        # The query is failing: its error is the one to raise, and the error of a close that
+        # fails too, an interrupt included, neither replaces it nor is chained to it.
+        _close_quietly(curs, 'A statement could not be closed after a failed query')
+        raise
+      # The query answered: a close that fails now is a `CleanupError`, never a request for a
+      # password, whatever words the driver uses.
+      _close(curs)
       return data, meta
-    finally:
-      curs.close()
   except Exception as e:
     message = force_unicode(smart_str(e))
     masked = mask_ssl_secrets(message)
-    if 'Access denied' in masked:
+    if 'Access denied' in masked and not getattr(db, 'kerberos', False) and not isinstance(e, CleanupError):
+      # Not for a Kerberos engine: its refusal is a missing right, and a password would not help.
       # Raised inside the handler of the error of the driver: without `from None` the error,
       # with its plaintext, is chained to this one and a traceback printer prints the chain.
       raise AuthenticationRequired() from None
     if masked != message:
       raise Exception(masked).with_traceback(sys.exc_info()[2]) from None
     raise
-  finally:
-    db.close()
 
 
 class Jdbc(object):
 
-  def __init__(self, driver_name, url, username, password, impersonation_property=None, impersonation_user=None, java_home=None):
+  def __init__(self, driver_name, url, username, password, impersonation_property=None, impersonation_user=None, java_home=None,
+               kerberos=False, session_user=None):
+    """`kerberos`: the engine authenticates by Kerberos. The MariaDB driver reads the ticket
+    from the cache of the user of Hue, no password is sent, and `username` is the account of
+    Hue on the engine. The engine names its own service in the auth switch. `session_user`:
+    right after the connection the session is switched to that user (EXECUTE AS of StarRocks)
+    and stays so."""
+    if session_user and ("'" in session_user or '\\' in session_user):
+      raise ValueError('The user of the session carries a quote or a backslash: the session is not switched')
+    if session_user is not None and not session_user:
+      # The switch is on and nobody is named: the session would silently stay on the account
+      # of Hue.
+      raise ValueError('The switch of the session names no user: the connection is not opened')
+    if kerberos and session_user is None:
+      # Said once per Jdbc, not once per connection: every query of this interpreter runs
+      # under one account, whoever is logged in.
+      LOG.warning('The switch of the session is off for a JDBC interpreter: every query of it runs under the account of Hue')
     if 'py4j' not in sys.modules:
       raise Exception('Required py4j module is not imported.')
 
@@ -367,33 +415,102 @@ class Jdbc(object):
     self.gateway = JavaGateway.launch_gateway(classpath=classpath, java_path=java_path)
 
     self.jdbc_driver = driver_name
+    self.kerberos = kerberos
+    self.session_user = session_user
     self.username = username
     self.password = password
 
     self.conn = None
 
   def test_connection(self, throw_exception=True):
+    """The probe of a credential: does the engine open a connection? Only a connection that
+    does not open is a refused credential. A connection that opens and does not close is
+    another error, and goes on whatever `throw_exception` says."""
     try:
-      self.connect()
-      return True
+      conn = self._open_connection()
     except Exception as e:
       message = force_unicode(smart_str(e))
+      masked = mask_ssl_secrets(message)
       if throw_exception:
-        if 'Access denied' in message:
-          raise AuthenticationRequired()
+        if 'Access denied' in masked and not self.kerberos:
+          # A Kerberos engine sends no password: an access denied is a right the ticket of Hue
+          # lacks, and the error passes as it is. Raised inside the handler of the error of the
+          # driver: `from None` keeps the error, with its plaintext, out of the chain.
+          raise AuthenticationRequired() from None
+        if masked != message:
+          raise Exception(masked).with_traceback(sys.exc_info()[2]) from None
         raise
       else:
         return False
-    finally:
-      self.close()
+    # A connection for the probe alone: closed with the probe, and nothing else.
+    _close(conn)
+    return True
+
+  def _open_connection(self):
+    """A connection of this Jdbc, opened now and owned by the caller: the login, and for a
+    Kerberos engine with a session user the switch of the session, on the connection alone."""
+    try:
+      self.gateway.jvm.Class.forName(self.jdbc_driver)
+      if self.kerberos:
+        # The engine names its user by the account of Hue and checks the ticket: no password is
+        # sent.
+        conn = self.gateway.jvm.java.sql.DriverManager.getConnection(self.db_url, self.username or '', None)
+      else:
+        conn = self.gateway.jvm.java.sql.DriverManager.getConnection(self.db_url, self.username, self.password)
+    except Exception as e:
+      _raise_masked(e)
+    if self.session_user:
+      statement = None
+      switch_error = None
+      try:
+        statement = conn.createStatement()
+        statement.execute("EXECUTE AS '%s'@'%%' WITH NO REVERT" % self.session_user)
+      except BaseException as e:
+        # An interrupt too: what was opened is closed before it goes on.
+        switch_error = e
+      # The cleanups never replace the error of the switch, and name neither the URL nor its
+      # password.
+      if statement is not None:
+        try:
+          statement.close()
+        except Exception:
+          LOG.warning('A statement of a connection could not be closed after EXECUTE AS')
+        except BaseException:
+          # An interrupt goes on, and the connection is closed before it does.
+          _close_quietly(conn, 'A connection could not be closed after an interrupted EXECUTE AS')
+          raise
+      if switch_error is not None:
+        _close_quietly(conn, 'A connection could not be closed after a failed EXECUTE AS')
+        if isinstance(switch_error, Exception):
+          try:
+            raise switch_error
+          except Exception:
+            _raise_masked(switch_error)
+        raise switch_error
+    return conn
+
+  @contextmanager
+  def connection(self):
+    """A connection for one operation, closed with it. The connectors cache the Jdbc for the
+    credentials and the gateway it holds, never for a connection."""
+    conn = self._open_connection()
+    try:
+      yield conn
+    except BaseException:
+      # An error is in flight, the error of the operation or the `CleanupError` of its cursor:
+      # that one is raised, and the error of a close that fails too, an interrupt included,
+      # neither replaces it nor is chained to it. So an interrupt of the close of the connection
+      # does not take the place of a `CleanupError` of the cursor: unlike the two closes of one
+      # cursor, these are two cleanups of two resources, and the first error is already the
+      # answer to the caller.
+      _close_quietly(conn, 'A connection could not be closed after an operation that did not finish cleanly')
+      raise
+    _close(conn)
 
   def connect(self):
+    # A connection for the callers that hold one: opened and owned by `self.conn` alone.
     if self.conn is None:
-      try:
-        self.gateway.jvm.Class.forName(self.jdbc_driver)
-        self.conn = self.gateway.jvm.java.sql.DriverManager.getConnection(self.db_url, self.username, self.password)
-      except Exception as e:
-        _raise_masked(e)
+      self.conn = self._open_connection()
 
   def cursor(self):
     return Cursor(self.conn)
@@ -468,10 +585,23 @@ class Cursor(object):
   def close(self):
     self._meta = None
 
+    # Both are closed whatever the other does: the first error is the one raised, and an
+    # interrupt (or another error outside Exception) over an error caught before it.
+    error = None
     if self.rs is not None:
-      self.rs.close()
+      try:
+        self.rs.close()
+      except BaseException as e:
+        error = e
       self.rs = None
 
     if self.stmt is not None:
-      self.stmt.close()
+      try:
+        self.stmt.close()
+      except BaseException as e:
+        if error is None or (not isinstance(e, Exception) and isinstance(error, Exception)):
+          error = e
       self.stmt = None
+
+    if error is not None:
+      raise error

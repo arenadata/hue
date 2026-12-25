@@ -17,12 +17,14 @@
 
 import os
 import logging
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 import desktop.tests
 import librdbms.conf
 import librdbms.jdbc
-from librdbms.jdbc import AuthenticationRequired, Jdbc, mask_ssl_secrets, query_and_fetch, ssl_url
+from librdbms.jdbc import AuthenticationRequired, CleanupError, Jdbc, mask_ssl_secrets, query_and_fetch, ssl_url
 
 
 class TestDatabasePasswordConfig(desktop.tests.BaseTestPasswordConfig):
@@ -694,3 +696,629 @@ class TestTheMaskOfTheTruststorePassword(object):
       logger.removeHandler(other)
       logger.setLevel(old_level)
     assert other.lines == ['Sending command: c2 xjdbc:mariadb://h:9030/?trustStorePassword=s3cret']
+
+
+class TestAConnectionPerOperation(object):
+  """Every operation of the JDBC interface opens a connection of its own and closes it: the
+  Jdbc that the connectors cache holds the credentials and the gateway, not a connection."""
+
+  def _jdbc(self, connections):
+    # A Jdbc on a mocked gateway whose driver hands out the given connections in turn.
+    import threading
+    with patch.object(librdbms.jdbc, 'JavaGateway'):
+      jdbc = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://sr:9030/', 'u', 'p')
+    jdbc.gateway = MagicMock()
+    jdbc.conn = None
+    # With two connections, both operations are inside the interface at once before any gets
+    # its connection.
+    gate = threading.Barrier(2) if len(connections) > 1 else None
+
+    def next_connection(*args):
+      # The barrier hands every thread its own index: no counter shared by the threads.
+      return connections[0 if gate is None else gate.wait(timeout=10)]
+
+    jdbc.gateway.jvm.java.sql.DriverManager.getConnection.side_effect = next_connection
+    for conn in connections:
+      # One statement with a result set of no rows and one column: a plain SELECT.
+      statement = conn.createStatement.return_value
+      statement.execute.return_value = True
+      result_set = statement.getResultSet.return_value
+      result_set.next.return_value = False
+      result_set.getMetaData.return_value.getColumnCount.return_value = 1
+    return jdbc
+
+  def _query(self, jdbc, thread_results, statement):
+    # An exception of a thread would be lost: it travels in the result instead.
+    try:
+      thread_results.append((statement, query_and_fetch(jdbc, statement)))
+    except Exception as e:
+      thread_results.append((statement, e))
+
+  def test_two_queries_at_once_get_a_connection_each(self):
+    # Before, the second operation borrowed the connection of the first and closed it under it.
+    import threading
+    connections = [MagicMock(name='conn_%s' % i) for i in range(2)]
+    jdbc = self._jdbc(connections)
+    results = []
+
+    threads = [threading.Thread(target=self._query, args=(jdbc, results, statement)) for statement in ('SELECT 1', 'SELECT 2')]
+    for thread in threads:
+      thread.start()
+    for thread in threads:
+      # Bounded: a thread left behind would hold the test run.
+      thread.join(timeout=20)
+    assert not [thread for thread in threads if thread.is_alive()]
+
+    assert jdbc.gateway.jvm.java.sql.DriverManager.getConnection.call_count == 2
+    for conn in connections:
+      conn.close.assert_called_once_with()
+    # Every operation came back with the answer of the statement of its own connection.
+    assert sorted(statement for statement, _ in results) == ['SELECT 1', 'SELECT 2']
+    assert not [result for _, result in results if isinstance(result, Exception)], results
+    # The first column name of the metadata of an answer is the one of its own result set.
+
+    def first_column(meta):
+      return meta[0][0]
+
+    names = {id(conn.createStatement.return_value.getResultSet.return_value.getMetaData.return_value.getColumnName.return_value)
+             for conn in connections}
+    assert {id(first_column(result)) for _, (_, result) in results} == names
+    assert len(names) == 2
+    assert jdbc.conn is None
+
+  def test_the_probe_of_a_connection_never_touches_a_connection_held_by_connect(self):
+    # test_connection is the probe of create_session: it opens a connection of its own and
+    # closes that one. A connection that a direct caller holds through connect() stays open.
+    connections = [MagicMock(name='conn_%s' % i) for i in range(1)]
+    jdbc = self._jdbc(connections)
+    jdbc.conn = MagicMock(name='held')
+    held = jdbc.conn
+
+    assert jdbc.test_connection() is True
+
+    assert jdbc.conn is held
+    held.close.assert_not_called()
+    connections[0].close.assert_called_once_with()
+
+  def test_a_close_that_fails_after_a_failing_query_keeps_the_error_of_the_query(self):
+    # The error of the close neither replaces the error of the query nor is chained to it, and
+    # the error of the query is masked as the errors of the driver are.
+    conn = MagicMock(name='conn')
+    jdbc = self._jdbc([conn])
+    jdbc.db_url = 'jdbc:mariadb://sr:9030/?trustStorePassword=s3cret'
+    conn.createStatement.return_value.execute.side_effect = RuntimeError('query failed ' + jdbc.db_url)
+    conn.close.side_effect = RuntimeError('close failed')
+
+    import traceback
+
+    import pytest
+    with pytest.raises(Exception) as e:
+      query_and_fetch(jdbc, 'SELECT 1')
+
+    assert 'query failed' in str(e.value)
+    formatted = ''.join(traceback.format_exception(e.type, e.value, e.tb))
+    assert 's3cret' not in formatted
+    assert 'close failed' not in formatted
+    assert 'trustStorePassword=***' in formatted
+    conn.close.assert_called_once_with()
+
+  def test_an_interrupt_during_the_close_of_the_connection_keeps_the_error_of_the_query(self):
+    # The query fails, and an interrupt comes while its connection is closed: the connection is
+    # closed, the error of the query is the one raised, and the interrupt, with the error of the
+    # driver unmasked in its chain, is not raised over it.
+    conn = MagicMock(name='conn')
+    jdbc = self._jdbc([conn])
+    jdbc.db_url = 'jdbc:mariadb://sr:9030/?trustStorePassword=s3cret'
+    conn.createStatement.return_value.execute.side_effect = RuntimeError('query failed ' + jdbc.db_url)
+    conn.close.side_effect = KeyboardInterrupt
+
+    import traceback
+
+    import pytest
+    with pytest.raises(Exception) as e:
+      query_and_fetch(jdbc, 'SELECT 1')
+
+    assert 'query failed' in str(e.value) and 'trustStorePassword=***' in str(e.value)
+    formatted = ''.join(traceback.format_exception(e.type, e.value, e.tb))
+    assert 's3cret' not in formatted and 'KeyboardInterrupt' not in formatted
+    conn.close.assert_called_once_with()
+
+  def test_an_interrupt_during_the_close_of_the_statement_keeps_the_error_of_the_query(self):
+    # The same for the statement of the query: its close is interrupted, the error of the query
+    # stays the one raised, masked.
+    with patch.object(librdbms.jdbc, 'JavaGateway'):
+      jdbc = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://sr:9030/?trustStorePassword=s3cret', 'u', 'p')
+    jdbc.gateway = MagicMock()
+    statement = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value.createStatement.return_value
+    statement.execute.side_effect = RuntimeError('Query was refused ' + jdbc.db_url)
+    statement.close.side_effect = KeyboardInterrupt
+
+    import traceback
+    with pytest.raises(Exception) as e:
+      query_and_fetch(jdbc, 'SELECT 1')
+
+    assert 'Query was refused' in str(e.value) and 'trustStorePassword=***' in str(e.value)
+    formatted = ''.join(traceback.format_exception(e.type, e.value, e.tb))
+    assert 's3cret' not in formatted and 'KeyboardInterrupt' not in formatted
+    statement.close.assert_called_once_with()
+
+  def test_an_interrupt_while_the_result_set_is_closed_still_closes_the_statement(self):
+    # The close of the result set is interrupted: the statement is closed all the same, and the
+    # interrupt goes on.
+    from librdbms.jdbc import Cursor
+    curs = Cursor(MagicMock(name='conn'))
+    curs.rs, curs.stmt = MagicMock(name='rs'), MagicMock(name='stmt')
+    statement = curs.stmt
+    curs.rs.close.side_effect = KeyboardInterrupt
+
+    import pytest
+    with pytest.raises(KeyboardInterrupt):
+      curs.close()
+
+    statement.close.assert_called_once_with()
+    assert curs.rs is None and curs.stmt is None
+
+  def test_an_interrupt_while_the_statement_is_closed_wins_over_the_error_of_the_result_set_close(self):
+    # The close of the result set fails, and the close of the statement is interrupted: both are
+    # closed, and the interrupt is the one raised.
+    from librdbms.jdbc import Cursor
+    curs = Cursor(MagicMock(name='conn'))
+    curs.rs, curs.stmt = MagicMock(name='rs'), MagicMock(name='stmt')
+    statement = curs.stmt
+    curs.rs.close.side_effect = RuntimeError('result set close failed')
+    statement.close.side_effect = KeyboardInterrupt
+
+    import pytest
+    with pytest.raises(KeyboardInterrupt):
+      curs.close()
+
+    statement.close.assert_called_once_with()
+    assert curs.rs is None and curs.stmt is None
+
+  def test_an_interrupt_while_the_result_set_is_closed_after_a_failing_fetch_keeps_the_error_of_the_query(self):
+    # The fetch fails, and an interrupt comes while the result set of the query is closed: the
+    # statement is closed, the error of the query is the one raised, masked.
+    with patch.object(librdbms.jdbc, 'JavaGateway'):
+      jdbc = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://sr:9030/?trustStorePassword=s3cret', 'u', 'p')
+    jdbc.gateway = MagicMock()
+    statement = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value.createStatement.return_value
+    statement.execute.return_value = True
+    result_set = statement.getResultSet.return_value
+    result_set.next.side_effect = RuntimeError('fetch failed ' + jdbc.db_url)
+    result_set.close.side_effect = KeyboardInterrupt
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+
+    import traceback
+    with pytest.raises(Exception) as e:
+      query_and_fetch(jdbc, 'SELECT 1')
+
+    assert 'fetch failed' in str(e.value) and 'trustStorePassword=***' in str(e.value)
+    formatted = ''.join(traceback.format_exception(e.type, e.value, e.tb))
+    assert 's3cret' not in formatted and 'KeyboardInterrupt' not in formatted
+    statement.close.assert_called_once_with()
+    conn.close.assert_called_once_with()
+
+  def test_a_probe_whose_login_succeeds_and_whose_close_fails_is_not_a_refused_credential(self):
+    # The login of the probe succeeds and the close of its connection fails: that is not an
+    # engine refusing a credential. The error of the close goes on, masked, instead of False.
+    for throw_exception in (False, True):
+      conn = MagicMock(name='conn')
+      jdbc = self._jdbc([conn])
+      jdbc.db_url = 'jdbc:mariadb://sr:9030/?trustStorePassword=s3cret'
+      conn.close.side_effect = RuntimeError('close failed ' + jdbc.db_url)
+
+      import traceback
+      with pytest.raises(CleanupError) as e:
+        jdbc.test_connection(throw_exception=throw_exception)
+
+      assert 'close failed' in str(e.value) and 'trustStorePassword=***' in str(e.value)
+      formatted = ''.join(traceback.format_exception(e.type, e.value, e.tb))
+      assert 's3cret' not in formatted
+      conn.close.assert_called_once_with()
+
+  def test_a_close_that_fails_after_a_good_query_is_raised_masked(self):
+    conn = MagicMock(name='conn')
+    jdbc = self._jdbc([conn])
+    jdbc.db_url = 'jdbc:mariadb://sr:9030/?trustStorePassword=s3cret'
+    conn.close.side_effect = RuntimeError('close failed ' + jdbc.db_url)
+
+    import pytest
+    with pytest.raises(Exception) as e:
+      query_and_fetch(jdbc, 'SELECT 1')
+
+    assert 'close failed' in str(e.value)
+    assert 's3cret' not in str(e.value)
+
+  def test_a_close_that_says_access_denied_after_a_good_query_is_not_a_refused_credential(self):
+    # The query answered, and the close of its connection fails with the words of a refused
+    # credential: the credential was not refused. The error is masked and raised as it is, not as
+    # a request for a password.
+    conn = MagicMock(name='conn')
+    jdbc = self._jdbc([conn])
+    jdbc.db_url = 'jdbc:mariadb://sr:9030/?trustStorePassword=s3cret'
+    conn.close.side_effect = RuntimeError('Access denied ' + jdbc.db_url)
+
+    with pytest.raises(CleanupError) as e:
+      query_and_fetch(jdbc, 'SELECT 1')
+
+    assert 'trustStorePassword=***' in str(e.value) and 's3cret' not in str(e.value)
+
+  def test_a_close_of_the_cursor_that_says_access_denied_after_a_good_query_is_not_a_refused_credential(self):
+    # The query answered, and the result set or the statement of its cursor fails to close with
+    # the words of a refused credential: not a request for a password, the masked error as it is.
+    for which in ('result_set', 'statement'):
+      with patch.object(librdbms.jdbc, 'JavaGateway'):
+        jdbc = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://sr:9030/?trustStorePassword=s3cret', 'u', 'p')
+      jdbc.gateway = MagicMock()
+      statement = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value.createStatement.return_value
+      statement.execute.return_value = True
+      result_set = statement.getResultSet.return_value
+      result_set.next.return_value = False
+      result_set.getMetaData.return_value.getColumnCount.return_value = 1
+      getattr(result_set if which == 'result_set' else statement, 'close').side_effect = RuntimeError(
+          'Access denied ' + jdbc.db_url)
+
+      conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+      with pytest.raises(CleanupError) as e:
+        query_and_fetch(jdbc, 'SELECT 1')
+
+      assert 'trustStorePassword=***' in str(e.value) and 's3cret' not in str(e.value), which
+      conn.close.assert_called_once_with()
+
+  def test_a_cursor_that_will_not_close_wins_over_an_interrupt_while_the_connection_is_closed(self):
+    # The query answered, the close of its cursor fails, and the close of its connection is
+    # interrupted: the error of the cursor is the one raised, the interrupt is not raised over it.
+    conn = MagicMock(name='conn')
+    jdbc = self._jdbc([conn])
+    statement = conn.createStatement.return_value
+    result_set = statement.getResultSet.return_value
+    result_set.close.side_effect = RuntimeError('cursor close failed')
+    conn.close.side_effect = KeyboardInterrupt
+
+    with pytest.raises(CleanupError) as e:
+      query_and_fetch(jdbc, 'SELECT 1')
+
+    assert 'cursor close failed' in str(e.value)
+    statement.close.assert_called_once_with()
+    conn.close.assert_called_once_with()
+
+  def test_an_interrupt_in_the_query_closes_the_cursor_and_the_connection_and_goes_on(self):
+    # An interrupt while the statement runs or the rows are read: the cursor and the connection
+    # are closed, and the interrupt goes on.
+    for where in ('execute', 'fetch'):
+      conn = MagicMock(name='conn')
+      jdbc = self._jdbc([conn])
+      statement = conn.createStatement.return_value
+      if where == 'execute':
+        statement.execute.side_effect = KeyboardInterrupt
+      else:
+        statement.execute.return_value = True
+        statement.getResultSet.return_value.next.side_effect = KeyboardInterrupt
+
+      with pytest.raises(KeyboardInterrupt):
+        query_and_fetch(jdbc, 'SELECT 1')
+
+      statement.close.assert_called_once_with()
+      conn.close.assert_called_once_with()
+
+  def test_an_interrupt_while_the_cursor_of_a_good_query_is_closed_goes_on(self):
+    # The query answered, the close of its result set fails, and the close of its statement is
+    # interrupted: the interrupt is the one raised.
+    with patch.object(librdbms.jdbc, 'JavaGateway'):
+      jdbc = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://sr:9030/', 'u', 'p')
+    jdbc.gateway = MagicMock()
+    statement = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value.createStatement.return_value
+    statement.execute.return_value = True
+    result_set = statement.getResultSet.return_value
+    result_set.next.return_value = False
+    result_set.getMetaData.return_value.getColumnCount.return_value = 1
+    result_set.close.side_effect = RuntimeError('result set close failed')
+    statement.close.side_effect = KeyboardInterrupt
+
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    with pytest.raises(KeyboardInterrupt):
+      query_and_fetch(jdbc, 'SELECT 1')
+
+    conn.close.assert_called_once_with()
+
+  def test_a_statement_close_that_fails_after_a_failing_query_keeps_the_error_of_the_query(self):
+    # The query fails, and the close of its statement fails too: the error is the one of the
+    # query, masked, and the error of the close neither replaces it nor is chained to it.
+    with patch.object(librdbms.jdbc, 'JavaGateway'):
+      jdbc = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://sr:9030/?trustStorePassword=s3cret', 'u', 'p')
+    jdbc.gateway = MagicMock()
+    statement = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value.createStatement.return_value
+    statement.execute.side_effect = RuntimeError('Query was refused ' + jdbc.db_url)
+    statement.close.side_effect = RuntimeError('statement close failed')
+
+    import traceback
+    with pytest.raises(Exception) as e:
+      query_and_fetch(jdbc, 'SELECT 1')
+
+    assert 'Query was refused' in str(e.value)
+    formatted = ''.join(traceback.format_exception(e.type, e.value, e.tb))
+    assert 's3cret' not in formatted
+    assert 'statement close failed' not in formatted
+
+  def test_a_cursor_raises_the_first_error_of_its_two_closes_and_closes_both(self):
+    # On a good query nothing catches the error of a close: the first one is raised, and the
+    # statement is closed whatever the result set did.
+    result_set = MagicMock()
+    result_set.close.side_effect = RuntimeError('result set close failed')
+    statement = MagicMock()
+    statement.close.side_effect = RuntimeError('statement close failed')
+    curs = librdbms.jdbc.Cursor(MagicMock())
+    curs.rs = result_set
+    curs.stmt = statement
+
+    with pytest.raises(RuntimeError, match='result set close failed'):
+      curs.close()
+
+    statement.close.assert_called_once_with()
+    assert curs.rs is None and curs.stmt is None
+
+  def test_a_statement_is_closed_when_the_close_of_its_result_set_fails(self):
+    # The fetch fails, and the close of the result set fails too: the statement is still closed,
+    # and the error is the one of the fetch, masked.
+    with patch.object(librdbms.jdbc, 'JavaGateway'):
+      jdbc = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://sr:9030/?trustStorePassword=s3cret', 'u', 'p')
+    jdbc.gateway = MagicMock()
+    statement = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value.createStatement.return_value
+    statement.execute.return_value = True
+    result_set = statement.getResultSet.return_value
+    result_set.getMetaData.return_value.getColumnCount.return_value = 1
+    result_set.next.side_effect = RuntimeError('Fetch failed ' + jdbc.db_url)
+    result_set.close.side_effect = RuntimeError('result set close failed')
+
+    import traceback
+    with pytest.raises(Exception) as e:
+      query_and_fetch(jdbc, 'SELECT 1')
+
+    assert 'Fetch failed' in str(e.value)
+    formatted = ''.join(traceback.format_exception(e.type, e.value, e.tb))
+    assert 's3cret' not in formatted
+    assert 'result set close failed' not in formatted
+    statement.close.assert_called_once_with()
+
+
+class TestAKerberosConnection(object):
+  """The MariaDB driver reaches a StarRocks FE with Kerberos: the ticket comes from the cache
+  of the user of Hue, the engine names its own service, the account of Hue is sent with no
+  password, and the session is switched to the logged-in user."""
+
+  def _jdbc(self, **kwargs):
+    with patch('librdbms.jdbc.JavaGateway'):
+      jdbc = Jdbc('org.mariadb.jdbc.Driver', kwargs.pop('url', 'jdbc:mariadb://sr:9030/'), kwargs.pop('username', None),
+                  kwargs.pop('password', None), **kwargs)
+    jdbc.gateway = MagicMock()
+    jdbc.conn = None
+    return jdbc
+
+  def _connect(self, jdbc):
+    jdbc.connect()
+    return jdbc.gateway.jvm.java.sql.DriverManager.getConnection
+
+  def test_the_url_is_not_changed(self):
+    # The engine sends its own service principal in the auth switch: the URL carries none.
+    assert self._jdbc(kerberos=True).db_url == 'jdbc:mariadb://sr:9030/'
+
+  def test_a_kerberos_connection_is_opened_with_the_account_and_no_password(self):
+    # The engine names its user by the account of Hue and checks the ticket: the password
+    # is not sent.
+    jdbc = self._jdbc(username='hue', password='not-sent', kerberos=True)
+
+    self._connect(jdbc).assert_called_once_with('jdbc:mariadb://sr:9030/', 'hue', None)
+
+  def test_a_kerberos_connection_without_an_account_sends_no_user(self):
+    self._connect(self._jdbc(kerberos=True)).assert_called_once_with('jdbc:mariadb://sr:9030/', '', None)
+
+  def test_the_session_is_switched_to_the_user_right_after_the_connection(self):
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice')
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+
+    self._connect(jdbc)
+
+    statement = conn.createStatement.return_value
+    statement.execute.assert_called_once_with("EXECUTE AS 'alice'@'%' WITH NO REVERT")
+    statement.close.assert_called_once_with()
+
+  def test_a_failed_switch_leaves_no_open_connection(self):
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice')
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    conn.createStatement.return_value.execute.side_effect = RuntimeError('EXECUTE AS failed')
+
+    with pytest.raises(RuntimeError, match='EXECUTE AS failed'):
+      self._connect(jdbc)
+
+    conn.close.assert_called_once_with()
+    assert jdbc.conn is None
+
+  def test_a_session_user_with_a_quote_or_a_backslash_is_refused(self):
+    for session_user in ("ali'ce", 'ali\\ce'):
+      with pytest.raises(ValueError, match='carries a quote'):
+        self._jdbc(kerberos=True, session_user=session_user)
+
+  def test_a_session_left_on_the_account_of_hue_is_logged_once(self, caplog):
+    # With the switch of the session off every query runs under the account of Hue: one warning
+    # when the Jdbc is built, none for a Jdbc that switches the session.
+    import logging
+    with caplog.at_level(logging.WARNING):
+      with patch.object(librdbms.jdbc, 'JavaGateway'):
+        Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://sr:9030/', 'hue', None, kerberos=True, session_user=None)
+      assert len([r for r in caplog.records if 'account of Hue' in r.getMessage()]) == 1
+      with patch.object(librdbms.jdbc, 'JavaGateway'):
+        Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://sr:9030/', 'hue', None, kerberos=True, session_user='alice')
+      assert len([r for r in caplog.records if 'account of Hue' in r.getMessage()]) == 1
+
+  def test_a_session_switch_to_nobody_is_refused(self):
+    # The switch is on and no user is named: the session would silently stay on the account of
+    # Hue. Nobody is not a user; the switch off is `None`.
+    with pytest.raises(ValueError, match='names no user'):
+      self._jdbc(kerberos=True, session_user='')
+
+  def test_a_connection_stays_out_of_sight_until_the_session_is_switched(self):
+    # Between the login and EXECUTE AS the connection still runs as the account of Hue: no
+    # other request may borrow it from the cache meanwhile.
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice')
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    statements = []
+    conn.createStatement.return_value.execute.side_effect = lambda sql: statements.append((sql, jdbc.conn))
+
+    self._connect(jdbc)
+
+    assert statements == [("EXECUTE AS 'alice'@'%' WITH NO REVERT", None)]
+    assert jdbc.conn is conn
+
+  def test_a_failed_switch_whose_close_fails_too_keeps_its_own_error(self, caplog):
+    # The error of the switch is the one raised, masked as the errors of the driver are; the
+    # error of the close does not replace it and is not chained to it.
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice',
+                      url='jdbc:mariadb://sr:9030/?trustStorePassword=s3cret')
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    conn.createStatement.return_value.execute.side_effect = RuntimeError('EXECUTE AS failed ' + jdbc.db_url)
+    conn.close.side_effect = RuntimeError('close failed')
+
+    import logging
+    import traceback
+    with caplog.at_level(logging.WARNING):
+      with pytest.raises(Exception) as e:
+        self._connect(jdbc)
+
+    assert 'EXECUTE AS failed' in str(e.value)
+    formatted = ''.join(traceback.format_exception(e.type, e.value, e.tb))
+    assert 's3cret' not in formatted
+    assert 'close failed' not in formatted
+    # The warning of the failed close names neither the URL nor the password.
+    assert 's3cret' not in caplog.text and 'jdbc:' not in caplog.text
+    conn.close.assert_called_once_with()
+    assert jdbc.conn is None
+
+  def test_a_failed_switch_whose_statement_will_not_close_keeps_its_own_error(self):
+    # The statement and the connection fail to close: the error is the one of the switch.
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice',
+                      url='jdbc:mariadb://sr:9030/?trustStorePassword=s3cret')
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    statement = conn.createStatement.return_value
+    statement.execute.side_effect = RuntimeError('EXECUTE AS failed ' + jdbc.db_url)
+    statement.close.side_effect = RuntimeError('statement close failed')
+
+    import traceback
+    with pytest.raises(Exception) as e:
+      self._connect(jdbc)
+
+    assert 'EXECUTE AS failed' in str(e.value)
+    formatted = ''.join(traceback.format_exception(e.type, e.value, e.tb))
+    assert 's3cret' not in formatted
+    assert 'statement close failed' not in formatted
+    assert jdbc.conn is None
+
+  def test_an_interrupt_during_the_session_switch_leaves_nothing_open(self):
+    # A KeyboardInterrupt or a GreenletExit is not an Exception: the statement and the
+    # connection are closed all the same, and the interrupt goes on.
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice')
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    statement = conn.createStatement.return_value
+    statement.execute.side_effect = KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+      self._connect(jdbc)
+
+    statement.close.assert_called_once_with()
+    conn.close.assert_called_once_with()
+    assert jdbc.conn is None
+
+  def test_an_interrupt_while_the_statement_of_the_switch_is_closed_leaves_nothing_open(self):
+    # The switch is interrupted, and the close of its statement is interrupted too: the
+    # connection is closed all the same before the interrupt goes on.
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice')
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    statement = conn.createStatement.return_value
+    statement.execute.side_effect = KeyboardInterrupt()
+    statement.close.side_effect = KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+      self._connect(jdbc)
+
+    conn.close.assert_called_once_with()
+    assert jdbc.conn is None
+
+  def test_without_a_session_user_nothing_is_executed(self):
+    jdbc = self._jdbc(username='hue', kerberos=True)
+
+    self._connect(jdbc)
+
+    jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value.createStatement.assert_not_called()
+
+  def test_without_kerberos_the_connection_is_opened_as_before(self):
+    jdbc = self._jdbc()
+
+    self._connect(jdbc).assert_called_once_with(jdbc.db_url, None, None)
+
+  def test_an_access_denied_of_a_kerberos_engine_is_not_an_auth_form(self):
+    # The ticket authenticated; what is denied is a right on the engine (the EXECUTE AS switch
+    # without the IMPERSONATE right). A password would not help, so the error passes as it is.
+
+    class DriverError(Exception):
+      pass
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='viewer')
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    conn.createStatement.return_value.execute.side_effect = DriverError(
+        'Access denied; you need (at least one of) the IMPERSONATE privilege(s) on USER viewer')
+
+    with pytest.raises(DriverError, match='IMPERSONATE'):
+      jdbc.test_connection()
+
+  def _jdbc_for_a_query(self):
+    # A Jdbc of this class on a mocked gateway, its one connection answering one statement.
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice')
+    manager = jdbc.gateway.jvm.java.sql.DriverManager
+    conn = manager.getConnection.return_value
+    statement = conn.createStatement.return_value
+    statement.execute.return_value = True
+    result_set = statement.getResultSet.return_value
+    result_set.next.return_value = False
+    result_set.getMetaData.return_value.getColumnCount.return_value = 1
+    return jdbc, manager, conn, statement
+
+  def test_every_operation_logs_in_and_switches_the_session_on_its_own_connection(self):
+    # A connection is opened for one operation: the login by the ticket and the switch of the
+    # session belong to that operation, and the connection is closed with it.
+    jdbc, manager, conn, statement = self._jdbc_for_a_query()
+
+    query_and_fetch(jdbc, 'SELECT 1')
+
+    manager.getConnection.assert_called_once_with('jdbc:mariadb://sr:9030/', 'hue', None)
+    assert [call[0][0] for call in statement.execute.call_args_list] == [
+        "EXECUTE AS 'alice'@'%' WITH NO REVERT", 'SELECT 1']
+    conn.close.assert_called_once_with()
+    assert jdbc.conn is None
+
+  def test_an_access_denied_of_a_kerberos_engine_is_not_an_auth_form_in_a_query(self):
+    # The switch of the session succeeds, the query itself is refused: the error of the engine
+    # reaches the user, and no form for a password opens.
+    class DriverError(Exception):
+      pass
+
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice')
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    statement_of_the_switch = MagicMock(name='statement_of_the_switch')
+    statement_of_the_query = MagicMock(name='statement_of_the_query')
+    conn.createStatement.side_effect = [statement_of_the_switch, statement_of_the_query]
+    statement_of_the_query.execute.side_effect = DriverError(
+        'Access denied; you need (at least one of) the SELECT privilege(s)')
+
+    with pytest.raises(DriverError, match='SELECT privilege'):
+      query_and_fetch(jdbc, 'SELECT 1')
+
+    statement_of_the_switch.execute.assert_called_once_with("EXECUTE AS 'alice'@'%' WITH NO REVERT")
+    statement_of_the_query.execute.assert_called_once_with('SELECT 1')
+    statement_of_the_switch.close.assert_called_once_with()
+    statement_of_the_query.close.assert_called_once_with()
+    conn.close.assert_called_once_with()
+
+  def test_an_access_denied_of_another_engine_still_asks_for_the_password(self):
+    jdbc = self._jdbc(username='u', password='p')
+    jdbc.gateway.jvm.java.sql.DriverManager.getConnection.side_effect = Exception('Access denied for user')
+
+    with pytest.raises(AuthenticationRequired):
+      query_and_fetch(jdbc, 'SELECT 1')

@@ -18,9 +18,8 @@
 import logging
 
 from librdbms.jdbc import Jdbc, query_and_fetch
-
-from notebook.connectors.jdbc import API_CACHE, Assist, JdbcApi
 from notebook.connectors.base import Api, AuthenticationRequired
+from notebook.connectors.jdbc import Assist, JdbcApi
 
 LOG = logging.getLogger()
 
@@ -34,17 +33,13 @@ class JdbcApiStarrocks(JdbcApi):
     self.row_limit = self.options.get('row_limit', 1000)
     self.java_home = self._resolve_java_home() if hasattr(self, '_resolve_java_home') else None
 
-    if self.cache_key in API_CACHE:
-      self.db = API_CACHE[self.cache_key]
-    elif 'password' in self.options:
-      username = self.options.get('user', self.user.username)
-      impersonation_property = self.options.get('impersonation_property')
-      kwargs = dict(impersonation_property=impersonation_property, impersonation_user=username)
-      if self.java_home is not None:
-        kwargs['java_home'] = self.java_home
-      self.db = API_CACHE[self.cache_key] = Jdbc(
-        self.options['driver'], self.options['url'], username, self.options['password'], **kwargs
-      )
+    settings = self._settings()
+    self.db = self._db_of_the_cache(settings)
+    if self.db is None and settings.credential != 'form':
+      self._keep(self._jdbc(settings, self._configured_password(settings)), settings)
+
+  def _login_username(self):
+    return self.options.get('user', self.user.username)
 
   def _createAssist(self, db):
     return StarrocksAssist(db)

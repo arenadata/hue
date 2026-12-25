@@ -15,20 +15,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
 import sys
+import logging
 from builtins import object
+from collections import namedtuple
 
 from django.utils.translation import gettext as _
 
 from desktop.lib.i18n import force_unicode, smart_str
-from librdbms.jdbc import Jdbc, query_and_fetch
+from librdbms.jdbc import CleanupError, Jdbc, query_and_fetch
 from notebook.connectors.base import Api, AuthenticationRequired, QueryError
 
 LOG = logging.getLogger()
 
-# Cache one JDBC connection by user for not saving user credentials
+# One Jdbc per interpreter and user: the holder of the credentials and of the gateway, never of a
+# connection (every operation opens its own). The key is the type, the id and the name of the
+# interpreter, and the user, so no two interpreters read as one.
 API_CACHE = {}
+# An entry of the cache: the Jdbc, and the options of the interpreter it was built from. They
+# travel in one entry, so a request never matches a Jdbc against the record of another.
+Kept = namedtuple('Kept', 'built_from db')
+# What a Jdbc is built from, read once: the record of the cache and the Jdbc come from one
+# snapshot, so the entry never describes settings the Jdbc was not built with.
+Settings = namedtuple('Settings', 'driver url impersonation_property login java_home credential')
 
 
 def query_error_handler(func):
@@ -41,7 +50,7 @@ def query_error_handler(func):
       message = force_unicode(smart_str(e))
       if 'error occurred while trying to connect to the Java server' in message:
         raise QueryError(_('%s: is the DB Proxy server running?') % message).with_traceback(sys.exc_info()[2])
-      elif 'Access denied' in message:
+      elif 'Access denied' in message and not isinstance(e, CleanupError):
         raise AuthenticationRequired('').with_traceback(sys.exc_info()[2])
       else:
         raise QueryError(message).with_traceback(sys.exc_info()[2])
@@ -52,7 +61,6 @@ def query_error_handler(func):
 class JdbcApi(Api):
 
   def __init__(self, user, interpreter=None):
-    global API_CACHE
     Api.__init__(self, user, interpreter=interpreter)
 
     self.db = None
@@ -63,13 +71,58 @@ class JdbcApi(Api):
     if 'enable_auth_form' in self.options and self.options['enable_auth_form'] == 'False':
       self.options['password'] = ''
 
-    if self.cache_key in API_CACHE:
-      self.db = API_CACHE[self.cache_key]
-    elif 'password' in self.options:
-      username = self.user.username
-      impersonation_property = self.options.get('impersonation_property')
-      self.db = API_CACHE[self.cache_key] = Jdbc(self.options['driver'], self.options['url'], username, self.options['password'],
-        impersonation_property=impersonation_property, impersonation_user=username, java_home=self.java_home)
+    # The settings are read once: the gate, the Jdbc and its record come from one snapshot.
+    settings = self._settings()
+    self.db = self._db_of_the_cache(settings)
+    if self.db is None and settings.credential != 'form':
+      self._keep(self._jdbc(settings, self._configured_password(settings)), settings)
+
+  def _db_of_the_cache(self, settings):
+    """The Jdbc kept for this interpreter and user, when it was built from the settings of the
+    snapshot. The options can change while Hue runs, and a Jdbc carries the ones it was built
+    with."""
+    kept = API_CACHE.get(self.cache_key)
+    if kept is not None and kept.built_from == settings:
+      return kept.db
+
+  def _keep(self, db, built_from):
+    """`built_from` is what the Jdbc was built from, taken before it was built: the options can
+    change while the engine is probed, and the entry must not describe what they are now."""
+    API_CACHE[self.cache_key] = Kept(built_from, db)
+    self.db = db
+
+  def _settings(self):
+    """The settings of the interpreter as they are now, read once for a Jdbc and its record."""
+    return Settings(
+        driver=self.options.get('driver'), url=self.options.get('url'),
+        impersonation_property=self.options.get('impersonation_property'), login=self._login_username(),
+        java_home=self.java_home, credential=self._credential()
+    )
+
+  @staticmethod
+  def _configured_password(settings):
+    """The password of the settings as the snapshot read it: not a second reading of the options."""
+    return settings.credential[1] if settings.credential != 'form' else ''
+
+  def _credential(self):
+    """The password of the settings, when the interpreter carries one: a Jdbc built for it is
+    not reused once it changes or goes. Without one the password comes from the form of the
+    session, which replaces it in place."""
+    if 'password' in self.options:
+      return ('settings', self.options['password'])
+    return 'form'
+
+  def _login_username(self):
+    # The name the engine is asked for.
+    return self.user.username
+
+  def _jdbc(self, settings, password):
+    """The connection of the interface, built from one snapshot of the settings."""
+    return Jdbc(
+        settings.driver, settings.url, settings.login, password,
+        impersonation_property=settings.impersonation_property, impersonation_user=settings.login,
+        java_home=settings.java_home
+    )
 
   def _resolve_java_home(self):
     service = self.options.get('java_runtime_service')
@@ -85,21 +138,24 @@ class JdbcApi(Api):
     return java_home
 
   def create_session(self, lang=None, properties=None):
-    global API_CACHE
     props = super(JdbcApi, self).create_session(lang, properties)
 
     properties = dict([(p['name'], p['value']) for p in properties]) if properties is not None else {}
     props['properties'] = {}  # We don't store passwords
 
+    # The settings are read once, before the engine is probed.
+    settings = self._settings()
     if self.db is None or not self.db.test_connection(throw_exception='password' not in properties):
       if 'password' in properties:
         user = self.user.username
         props['properties'] = {'user': user}
-        impersonation_property = self.options.get('impersonation_property')
-        self.db = API_CACHE[self.cache_key] = Jdbc(self.options['driver'], self.options['url'], user, properties.pop('password'),
-                                                   impersonation_property=impersonation_property, impersonation_user=user,
-                                                   java_home=self.java_home)
-        self.db.test_connection(throw_exception=True)
+        # The Jdbc of the form logs in as the user of Hue, as the form path always did; the
+        # record stays the one of the settings, so the next request finds the entry.
+        candidate = self._jdbc(settings._replace(login=user), properties.pop('password'))
+        # Kept for the interpreter and the user only when the engine takes the password: one
+        # that is refused would close the way to the next attempt.
+        candidate.test_connection(throw_exception=True)
+        self._keep(candidate, settings)
 
     if self.db is None:
       raise AuthenticationRequired()
@@ -196,7 +252,10 @@ class JdbcApi(Api):
 
   @property
   def cache_key(self):
-    return '%s-%s' % (self.interpreter['name'], self.user.username)
+    # The name is a display name and two interpreters can share it: the type is the key of the
+    # section of the ini or the id of a connector, the id tells two computes of one dialect apart.
+    return (self.interpreter.get('type'), self.interpreter.get('id'),
+            self.interpreter.get('name'), self.user.username)
 
   def _createAssist(self, db):
     return Assist(db)
