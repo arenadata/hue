@@ -1133,6 +1133,29 @@ class TestAKerberosConnection(object):
     conn.close.assert_called_once_with()
     assert jdbc.conn is None
 
+  def test_a_statement_that_cannot_be_created_after_the_login_leaves_no_open_connection(self, caplog):
+    # The login of the Kerberos connection succeeds and its statement does not: the connection
+    # is closed, and the error is masked as the errors of the driver are.
+    with patch.object(librdbms.jdbc, 'JavaGateway'):
+      jdbc = Jdbc('org.mariadb.jdbc.Driver', 'jdbc:mariadb://sr:9030/?trustStorePassword=s3cret', 'hue', None,
+                  kerberos=True, session_user='alice')
+    jdbc.gateway = MagicMock()
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    conn.createStatement.side_effect = RuntimeError('denied ' + jdbc.db_url)
+
+    import logging
+    import traceback
+    with caplog.at_level(logging.WARNING):
+      with pytest.raises(Exception) as e:
+        query_and_fetch(jdbc, 'SELECT 1')
+
+    assert 'denied' in str(e.value) and 'trustStorePassword=***' in str(e.value)
+    formatted = ''.join(traceback.format_exception(e.type, e.value, e.tb))
+    assert 's3cret' not in formatted
+    conn.close.assert_called_once_with()
+    # There was no statement to close: no warning says one could not be.
+    assert not [r for r in caplog.records if 'statement' in r.getMessage()]
+
   def test_a_session_user_with_a_quote_or_a_backslash_is_refused(self):
     for session_user in ("ali'ce", 'ali\\ce'):
       with pytest.raises(ValueError, match='carries a quote'):
@@ -1193,6 +1216,26 @@ class TestAKerberosConnection(object):
     conn.close.assert_called_once_with()
     assert jdbc.conn is None
 
+  def test_an_interrupt_while_the_statement_of_a_failed_switch_is_closed_keeps_the_error_of_the_switch(self):
+    # The switch fails, and an interrupt comes while its statement is closed: the interrupt does
+    # not take the place of the error of the switch, and the connection is closed all the same.
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice',
+                      url='jdbc:mariadb://sr:9030/?trustStorePassword=s3cret')
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    statement = conn.createStatement.return_value
+    statement.execute.side_effect = RuntimeError('EXECUTE AS failed ' + jdbc.db_url)
+    statement.close.side_effect = KeyboardInterrupt
+
+    import traceback
+    with pytest.raises(Exception) as e:
+      self._connect(jdbc)
+
+    assert 'EXECUTE AS failed' in str(e.value) and 'trustStorePassword=***' in str(e.value)
+    formatted = ''.join(traceback.format_exception(e.type, e.value, e.tb))
+    assert 's3cret' not in formatted and 'KeyboardInterrupt' not in formatted
+    statement.close.assert_called_once_with()
+    conn.close.assert_called_once_with()
+
   def test_a_failed_switch_whose_statement_will_not_close_keeps_its_own_error(self):
     # The statement and the connection fail to close: the error is the one of the switch.
     jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice',
@@ -1201,6 +1244,7 @@ class TestAKerberosConnection(object):
     statement = conn.createStatement.return_value
     statement.execute.side_effect = RuntimeError('EXECUTE AS failed ' + jdbc.db_url)
     statement.close.side_effect = RuntimeError('statement close failed')
+    conn.close.side_effect = RuntimeError('connection close failed')
 
     import traceback
     with pytest.raises(Exception) as e:
@@ -1209,7 +1253,9 @@ class TestAKerberosConnection(object):
     assert 'EXECUTE AS failed' in str(e.value)
     formatted = ''.join(traceback.format_exception(e.type, e.value, e.tb))
     assert 's3cret' not in formatted
-    assert 'statement close failed' not in formatted
+    assert 'statement close failed' not in formatted and 'connection close failed' not in formatted
+    statement.close.assert_called_once_with()
+    conn.close.assert_called_once_with()
     assert jdbc.conn is None
 
   def test_an_interrupt_during_the_session_switch_leaves_nothing_open(self):
@@ -1226,6 +1272,34 @@ class TestAKerberosConnection(object):
     statement.close.assert_called_once_with()
     conn.close.assert_called_once_with()
     assert jdbc.conn is None
+
+  def test_a_statement_that_will_not_close_after_a_good_switch_is_logged_and_the_connection_is_given(self, caplog):
+    # The switch succeeded and the close of its statement fails: that is a warning, the
+    # connection is handed to the operation.
+    import logging
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice')
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    statement = conn.createStatement.return_value
+    statement.close.side_effect = RuntimeError('statement close failed')
+
+    with caplog.at_level(logging.WARNING):
+      assert jdbc._open_connection() is conn
+
+    assert len([r for r in caplog.records if 'A statement of a connection could not be closed' in r.getMessage()]) == 1
+    assert 'statement close failed' not in ' '.join(r.getMessage() for r in caplog.records)
+    conn.close.assert_not_called()
+
+  def test_an_interrupt_while_the_statement_of_a_good_switch_is_closed_closes_the_connection(self):
+    # The switch succeeded and the close of its statement is interrupted: the connection is
+    # closed before the interrupt goes on.
+    jdbc = self._jdbc(username='hue', kerberos=True, session_user='alice')
+    conn = jdbc.gateway.jvm.java.sql.DriverManager.getConnection.return_value
+    conn.createStatement.return_value.close.side_effect = KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+      jdbc._open_connection()
+
+    conn.close.assert_called_once_with()
 
   def test_an_interrupt_while_the_statement_of_the_switch_is_closed_leaves_nothing_open(self):
     # The switch is interrupted, and the close of its statement is interrupted too: the

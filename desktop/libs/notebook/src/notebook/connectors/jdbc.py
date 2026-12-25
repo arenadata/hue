@@ -22,6 +22,7 @@ from collections import namedtuple
 
 from django.utils.translation import gettext as _
 
+from desktop.conf import KERBEROS
 from desktop.lib.i18n import force_unicode, smart_str
 from librdbms.jdbc import CleanupError, Jdbc, query_and_fetch
 from notebook.connectors.base import Api, AuthenticationRequired, QueryError
@@ -37,7 +38,8 @@ API_CACHE = {}
 Kept = namedtuple('Kept', 'built_from db')
 # What a Jdbc is built from, read once: the record of the cache and the Jdbc come from one
 # snapshot, so the entry never describes settings the Jdbc was not built with.
-Settings = namedtuple('Settings', 'driver url impersonation_property login java_home credential')
+Settings = namedtuple('Settings', 'driver url impersonation_property login java_home credential '
+                                 'kerberos impersonation_off user account')
 
 
 def query_error_handler(func):
@@ -50,7 +52,10 @@ def query_error_handler(func):
       message = force_unicode(smart_str(e))
       if 'error occurred while trying to connect to the Java server' in message:
         raise QueryError(_('%s: is the DB Proxy server running?') % message).with_traceback(sys.exc_info()[2])
-      elif 'Access denied' in message and not isinstance(e, CleanupError):
+      elif 'Access denied' in message and not getattr(args[0].db, 'kerberos', False) and not isinstance(e, CleanupError):
+        # Not for a Jdbc of Kerberos: the refusal of its engine is a missing right, and a password
+        # would not help. The mode is the one the Jdbc was built with, not the one of the settings
+        # by now.
         raise AuthenticationRequired('').with_traceback(sys.exc_info()[2])
       else:
         raise QueryError(message).with_traceback(sys.exc_info()[2])
@@ -74,7 +79,7 @@ class JdbcApi(Api):
     # The settings are read once: the gate, the Jdbc and its record come from one snapshot.
     settings = self._settings()
     self.db = self._db_of_the_cache(settings)
-    if self.db is None and settings.credential != 'form':
+    if self.db is None and (settings.credential != 'form' or settings.kerberos):
       self._keep(self._jdbc(settings, self._configured_password(settings)), settings)
 
   def _db_of_the_cache(self, settings):
@@ -96,7 +101,8 @@ class JdbcApi(Api):
     return Settings(
         driver=self.options.get('driver'), url=self.options.get('url'),
         impersonation_property=self.options.get('impersonation_property'), login=self._login_username(),
-        java_home=self.java_home, credential=self._credential()
+        java_home=self.java_home, credential=self._credential(), kerberos=self._authenticates_by_kerberos(),
+        impersonation_off=self._impersonation_is_off(), user=self.options.get('user'), account=self._login_account()
     )
 
   @staticmethod
@@ -116,13 +122,40 @@ class JdbcApi(Api):
     # The name the engine is asked for.
     return self.user.username
 
+  def _authenticates_by_kerberos(self):
+    return self.options.get('auth_type') == 'kerberos'
+
+  def _impersonation_is_off(self):
+    """Only an explicit false switches it off, in the spellings an ini can carry. Zero is not
+    one: it equals False for Python and would switch it off by accident."""
+    value = self.options.get('impersonation')
+    return value is False or (isinstance(value, str) and value.lower() == 'false')
+
   def _jdbc(self, settings, password):
-    """The connection of the interface, built from one snapshot of the settings."""
+    """The connection of the interface, built from one snapshot of the settings. An engine with
+    `auth_type=kerberos` sends no password: the driver reads the ticket of Hue, the account is the
+    one of the snapshot (the `user` of the options, else the first component of the principal of
+    Hue, else `hue`), and `impersonation` (on unless it is set to false) switches the session to
+    the logged-in user."""
+    if settings.kerberos:
+      return Jdbc(
+          settings.driver, settings.url, settings.account, None,
+          impersonation_property=None, impersonation_user=settings.login, java_home=settings.java_home,
+          kerberos=True,
+          session_user=None if settings.impersonation_off else settings.login
+      )
     return Jdbc(
         settings.driver, settings.url, settings.login, password,
         impersonation_property=settings.impersonation_property, impersonation_user=settings.login,
         java_home=settings.java_home
     )
+
+  def _login_account(self):
+    account = self.options.get('user')
+    if not account:
+      # The first component of the principal of Hue: without its instance and without its realm.
+      account = (KERBEROS.HUE_PRINCIPAL.get() or '').split('/')[0].split('@')[0] or 'hue'
+    return account
 
   def _resolve_java_home(self):
     service = self.options.get('java_runtime_service')
@@ -145,15 +178,18 @@ class JdbcApi(Api):
 
     # The settings are read once, before the engine is probed.
     settings = self._settings()
-    if self.db is None or not self.db.test_connection(throw_exception='password' not in properties):
-      if 'password' in properties:
+    # A Kerberos engine has no password to ask for: its refusal is raised at once, and is not
+    # answered by a form and a second connection.
+    probe_raises = 'password' not in properties or settings.kerberos
+    if self.db is None or not self.db.test_connection(throw_exception=probe_raises):
+      if 'password' in properties and not settings.kerberos:
         user = self.user.username
         props['properties'] = {'user': user}
+        # Kept for the interpreter and the user only when the engine takes the password: one
+        # that is refused would close the way to the next attempt.
         # The Jdbc of the form logs in as the user of Hue, as the form path always did; the
         # record stays the one of the settings, so the next request finds the entry.
         candidate = self._jdbc(settings._replace(login=user), properties.pop('password'))
-        # Kept for the interpreter and the user only when the engine takes the password: one
-        # that is refused would close the way to the next attempt.
         candidate.test_connection(throw_exception=True)
         self._keep(candidate, settings)
 

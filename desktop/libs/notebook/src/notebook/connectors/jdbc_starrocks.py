@@ -17,8 +17,8 @@
 
 import logging
 
-from librdbms.jdbc import Jdbc, query_and_fetch
-from notebook.connectors.base import Api, AuthenticationRequired
+from librdbms.jdbc import query_and_fetch
+from notebook.connectors.base import AuthenticationRequired
 from notebook.connectors.jdbc import Assist, JdbcApi
 
 LOG = logging.getLogger()
@@ -26,19 +26,11 @@ LOG = logging.getLogger()
 
 class JdbcApiStarrocks(JdbcApi):
 
-  def __init__(self, user, interpreter=None):
-    Api.__init__(self, user, interpreter=interpreter)
-    self.db = None
-    self.options = interpreter['options']
-    self.row_limit = self.options.get('row_limit', 1000)
-    self.java_home = self._resolve_java_home() if hasattr(self, '_resolve_java_home') else None
-
-    settings = self._settings()
-    self.db = self._db_of_the_cache(settings)
-    if self.db is None and settings.credential != 'form':
-      self._keep(self._jdbc(settings, self._configured_password(settings)), settings)
-
   def _login_username(self):
+    # With Kerberos the session is the user's own: `user` of the options is the account of the
+    # login only, so the logged-in user is passed, not that account.
+    if self._authenticates_by_kerberos():
+      return self.user.username
     return self.options.get('user', self.user.username)
 
   def _createAssist(self, db):

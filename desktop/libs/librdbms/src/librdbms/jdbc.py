@@ -468,18 +468,11 @@ class Jdbc(object):
       except BaseException as e:
         # An interrupt too: what was opened is closed before it goes on.
         switch_error = e
-      # The cleanups never replace the error of the switch, and name neither the URL nor its
-      # password.
-      if statement is not None:
-        try:
-          statement.close()
-        except Exception:
-          LOG.warning('A statement of a connection could not be closed after EXECUTE AS')
-        except BaseException:
-          # An interrupt goes on, and the connection is closed before it does.
-          _close_quietly(conn, 'A connection could not be closed after an interrupted EXECUTE AS')
-          raise
       if switch_error is not None:
+        # The switch failed: what it opened is closed, and neither an error nor an interrupt of
+        # those closes takes the place of the error of the switch.
+        if statement is not None:
+          _close_quietly(statement, 'A statement of a connection could not be closed after a failed EXECUTE AS')
         _close_quietly(conn, 'A connection could not be closed after a failed EXECUTE AS')
         if isinstance(switch_error, Exception):
           try:
@@ -487,6 +480,15 @@ class Jdbc(object):
           except Exception:
             _raise_masked(switch_error)
         raise switch_error
+      # The switch succeeded. The close of its statement never replaces an error in flight (there
+      # is none), and an interrupt goes on, the connection closed before it does.
+      try:
+        statement.close()
+      except Exception:
+        LOG.warning('A statement of a connection could not be closed after EXECUTE AS')
+      except BaseException:
+        _close_quietly(conn, 'A connection could not be closed after an interrupted EXECUTE AS')
+        raise
     return conn
 
   @contextmanager
