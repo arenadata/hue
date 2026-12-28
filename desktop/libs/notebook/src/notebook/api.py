@@ -146,8 +146,11 @@ def _execute_notebook(request, notebook, snippet):
         # interpreter.execute needs the sessions, but we don't want to persist them
         pre_execute_sessions = notebook['sessions']
         notebook['sessions'] = sessions
-        response['handle'] = interpreter.execute(notebook, snippet)
-        notebook['sessions'] = pre_execute_sessions
+        try:
+          response['handle'] = interpreter.execute(notebook, snippet)
+        finally:
+          # The sessions of the request can carry a password: a failed execute must not bring them into the history
+          notebook['sessions'] = pre_execute_sessions
 
       # Retrieve and remove the result from the handle
       if response['handle'] and response['handle'].get('sync'):
