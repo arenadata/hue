@@ -15,12 +15,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import sys
 
 from django.utils.translation import gettext as _, gettext_lazy as _t
 
 from desktop.conf import coerce_database
-from desktop.lib.conf import Config, ConfigSection, UnspecifiedConfigSection, coerce_json_dict, coerce_password_from_script
+from desktop.lib.conf import Config, ConfigSection, UnspecifiedConfigSection, coerce_bool, coerce_json_dict, coerce_password_from_script
 
 DATABASES = UnspecifiedConfigSection(
   key="databases",
@@ -129,3 +130,60 @@ def get_database_password(name):
     password = DATABASES[name].PASSWORD_SCRIPT.get()
 
   return password
+
+
+def get_jdbc_ssl_password():
+  """Get the password of the truststore: the environment first, then the script."""
+
+  password = os.environ.get('HUE_JDBC_TRUSTSTORE_PASSWORD')
+  if password:
+    return password
+
+  return SSL.PASSWORD_SCRIPT.get()
+
+
+SSL = ConfigSection(
+  key='ssl',
+  help=_t('TLS for the connections of the JDBC interface: the parameters of the driver are appended to every '
+          'JDBC URL that carries no ssl parameters of its own. Three families: jdbc:hive2://, jdbc:kyuubi:// and '
+          'jdbc:impala:// get ssl=true, sslTrustStore and trustStorePassword. jdbc:mysql:// gets sslMode=VERIFY_CA, '
+          'trustCertificateKeyStoreUrl and trustCertificateKeyStorePassword. jdbc:mariadb:// gets '
+          'sslMode=VERIFY_CA, trustStore and trustStorePassword. The truststore has to be a JKS file. An '
+          'empty cacerts verifies the engines against the truststore of the JVM. For the first family '
+          'cacerts and password cannot hold a semicolon or whitespace, and for jdbc:mariadb:// an ampersand or '
+          'whitespace: their drivers cannot carry it. With the section off, unless the URL carries its own TLS '
+          'settings, the MySQL driver still encrypts a connection the server offers TLS for and verifies '
+          'nothing, and the MariaDB driver speaks plaintext.'),
+  members=dict(
+    ENABLED=Config(
+      key="enabled",
+      help=_t("Append the ssl parameters to the JDBC connections."),
+      type=coerce_bool,
+      default=False
+    ),
+    CACERTS=Config(
+      key="cacerts",
+      help=_t("Path to the JKS truststore with the certificates of the engines. Empty uses the truststore of the JVM."),
+      type=str,
+      default=''
+    ),
+    PASSWORD=Config(
+      key="password",
+      help=_t("Password of the truststore of the JDBC engines' certificates. When the key is absent the value "
+              "comes from HUE_JDBC_TRUSTSTORE_PASSWORD, then from password_script. A key that is present and empty "
+              "means no password."),
+      private=True,
+      secret=True,
+      dynamic_default=get_jdbc_ssl_password
+    ),
+    PASSWORD_SCRIPT=Config(
+      key="password_script",
+      help=_t("Execute this script to produce the truststore password. This will be used when password is not set "
+              "and HUE_JDBC_TRUSTSTORE_PASSWORD is empty."),
+      private=True,
+      secret=True,
+      type=coerce_password_from_script,
+      default=None
+    ),
+  )
+)
