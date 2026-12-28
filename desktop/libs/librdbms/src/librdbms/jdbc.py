@@ -15,11 +15,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from builtins import range
-from builtins import object
-import logging
 import os
 import sys
+import logging
+from builtins import object, range
 
 from desktop.lib.i18n import force_unicode, smart_str
 from notebook.conf import DBPROXY_EXTRA_CLASSPATH
@@ -29,7 +28,7 @@ LOG = logging.getLogger()
 
 try:
   from py4j.java_gateway import JavaGateway, JavaObject
-except:
+except Exception:
   LOG.warning('Failed to import py4j')
 
 
@@ -70,7 +69,7 @@ class Jdbc(object):
         LOG.warning("Configured java_home '%s' has no bin/java; falling back to default java", java_home)
 
     if java_path is None:
-      os.environ["PATH"] = os.environ["PATH"] + ':/usr/java/default/bin' # TODO: more generic
+      os.environ["PATH"] = os.environ["PATH"] + ':/usr/java/default/bin'  # TODO: more generic
 
     classpath = os.environ.get('CLASSPATH', '')
     if DBPROXY_EXTRA_CLASSPATH.get():
@@ -102,6 +101,14 @@ class Jdbc(object):
         return False
     finally:
       self.close()
+
+  def shutdown(self):
+    """Stops the gateway of this connection. For a connection that is not kept: `close` only
+    closes the connection, the gateway of it would stay up."""
+    try:
+      self.close()
+    finally:
+      self.gateway.shutdown()
 
   def connect(self):
     if self.conn is None:
@@ -147,7 +154,7 @@ class Cursor(object):
         cell = self.rs.getObject(c + 1)
 
         if isinstance(cell, JavaObject):
-          cell = str(cell) # DATETIME
+          cell = str(cell)  # DATETIME
         row.append(cell)
 
       res.append(row)

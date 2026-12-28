@@ -21,6 +21,7 @@ import pytest
 from django.test import TestCase
 
 from desktop.lib.exceptions_renderable import PopupException
+from notebook.connectors.base import QueryError
 from notebook.connectors.jdbc_kyuubi import JdbcApiKyuubi
 
 CONNECTOR_MODULE = 'notebook.connectors.jdbc_kyuubi.has_connectors'
@@ -41,6 +42,17 @@ class TestJdbcApiKyuubi(TestCase):
     with pytest.raises(PopupException) as exc:
       api.create_session()
     assert exc.value.error_code == 401
+
+  def test_execute_blocked_without_base_access(self):
+    """A worker without an entry logs in from the session: the permission of the interpreter guards that path too."""
+    api = self._make_api(perms=set())
+    api.options, api.db, api.java_home, api.row_limit = {}, None, None, 1000
+    notebook = {'sessions': [{'type': 'kyuubi', 'properties': [{'name': 'password', 'value': 'pw-1'}]}]}
+    with patch(CONNECTOR_MODULE, return_value=False), patch('notebook.connectors.jdbc.Jdbc') as jdbc:
+      # the handler of execute wraps the refusal, the answer of the interface carries its message
+      with pytest.raises(QueryError, match='Missing permission'):
+        api.execute(notebook, {'type': 'kyuubi', 'statement': 'SELECT 1'})
+      jdbc.assert_not_called()
 
   def test_create_session_blocked_without_engine_access(self):
     api = self._make_api(perms={('kyuubi', 'access')}, interpreter_type='kyuubi_spark3')

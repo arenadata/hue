@@ -26,7 +26,7 @@ from notebook.connectors.jdbc import Assist, JdbcApi
 
 class JdbcApiKyuubi(JdbcApi):
 
-  def create_session(self, lang=None, properties=None):
+  def _check_the_form(self):
     if not has_connectors():
       if not self.user.has_hue_permission(action='access', app='kyuubi'):
         raise PopupException(_('Missing permission to access the Kyuubi interpreter'), error_code=401)
@@ -39,6 +39,9 @@ class JdbcApiKyuubi(JdbcApi):
             _('Missing permission to access the Kyuubi %s engine') % engine_name,
             error_code=401
           )
+
+  def create_session(self, lang=None, properties=None):
+    self._check_the_form()
     return super(JdbcApiKyuubi, self).create_session(lang, properties)
 
   def _createAssist(self, db):
