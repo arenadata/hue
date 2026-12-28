@@ -132,21 +132,22 @@ class JdbcApi(Api):
     return value is False or (isinstance(value, str) and value.lower() == 'false')
 
   def _jdbc(self, settings, password):
-    """The connection of the interface, built from one snapshot of the settings. An engine with
-    `auth_type=kerberos` sends no password: the driver reads the ticket of Hue, the account is the
-    one of the snapshot (the `user` of the options, else the first component of the principal of
-    Hue, else `hue`), and `impersonation` (on unless it is set to false) switches the session to
-    the logged-in user."""
+    """The connection of the interface, built from one snapshot of the settings. The login is the
+    one of the snapshot (`user` of the options, else the user of Hue); the session is switched to
+    the user who is logged in to Hue, never to that login. An engine with `auth_type=kerberos`
+    sends no password: the driver reads the ticket of Hue, the account is the one of the snapshot
+    (the `user` of the options, else the first component of the principal of Hue, else `hue`), and
+    `impersonation` (on unless it is set to false) switches the session."""
     if settings.kerberos:
       return Jdbc(
           settings.driver, settings.url, settings.account, None,
-          impersonation_property=None, impersonation_user=settings.login, java_home=settings.java_home,
+          impersonation_property=None, impersonation_user=self.user.username, java_home=settings.java_home,
           kerberos=True,
-          session_user=None if settings.impersonation_off else settings.login
+          session_user=None if settings.impersonation_off else self.user.username
       )
     return Jdbc(
         settings.driver, settings.url, settings.login, password,
-        impersonation_property=settings.impersonation_property, impersonation_user=settings.login,
+        impersonation_property=settings.impersonation_property, impersonation_user=self.user.username,
         java_home=settings.java_home
     )
 

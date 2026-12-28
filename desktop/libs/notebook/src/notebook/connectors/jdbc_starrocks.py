@@ -27,10 +27,8 @@ LOG = logging.getLogger()
 class JdbcApiStarrocks(JdbcApi):
 
   def _login_username(self):
-    # With Kerberos the session is the user's own: `user` of the options is the account of the
-    # login only, so the logged-in user is passed, not that account.
-    if self._authenticates_by_kerberos():
-      return self.user.username
+    # The account of the login: `user` of the options, else the user of Hue. A session switch or
+    # an impersonation property targets the logged-in user, whatever this account is.
     return self.options.get('user', self.user.username)
 
   def _createAssist(self, db):

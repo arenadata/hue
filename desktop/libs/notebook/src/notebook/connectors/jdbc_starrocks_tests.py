@@ -509,6 +509,18 @@ class TestJdbcApiStarrocks(TestCase):
     assert jdbc.call_args.args[3] == 'one'
     assert API_CACHE[api.cache_key].built_from.credential == ('settings', 'one')
 
+  def test_the_session_is_switched_to_the_logged_in_user_never_to_the_account_of_the_settings(self):
+    # A non-Kerberos interpreter can carry an account in its settings and a session parameter.
+    # The account is the login; the session is switched to the user who is logged in to Hue.
+    options = {'url': 'jdbc:mysql://starrocks:9030/', 'driver': 'com.mysql.cj.jdbc.Driver', 'password': '',
+               'user': 'svc', 'impersonation_property': 'user'}
+    alice = User(username='alice')
+    with patch('notebook.connectors.jdbc.Jdbc', side_effect=lambda *args, **kwargs: MagicMock(name='Jdbc')) as jdbc:
+      JdbcApiStarrocks(alice, interpreter={'options': dict(options), 'name': 'sr_impersonated', 'type': 'starrocks_impersonated'})
+
+    assert jdbc.call_args.args[2] == 'svc'
+    assert jdbc.call_args.kwargs['impersonation_user'] == 'alice'
+
   def test_the_constructor_reads_the_settings_once(self):
     # The gate of the constructor, the Jdbc and its record come from one snapshot. The options
     # change after it was taken: the Jdbc follows the snapshot, and nothing without a password
