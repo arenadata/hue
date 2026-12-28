@@ -256,6 +256,16 @@ ENABLE_EXTERNAL_STATEMENT = Config(
   default=False,
 )
 
+ENABLE_CUSTOM_CONNECTORS = Config(
+  key="enable_custom_connectors",
+  help=_t(
+    "Flag to let the API clients choose the connector interface and its options (URL, credentials...) of a snippet "
+    "with the 'custom' type. Off by default, as it lets any user reach any host the server can reach."
+  ),
+  type=coerce_bool,
+  default=False,
+)
+
 ENABLE_BATCH_EXECUTE = Config(
   key="enable_batch_execute",
   help=_t("Flag to enable the bulk submission of queries as a background task through Oozie."),
