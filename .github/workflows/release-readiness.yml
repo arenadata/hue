@@ -1,13 +1,6 @@
-# Thin wrapper to place in the project at .github/workflows/release-readiness.yml. It must exist on the default
-# branch (GitHub dispatches from there) and on every line branch: ADRM dispatches it on the line branch itself
-# in mode=inspect to learn the declared project version of the branch head, in mode=dependencies to read the
-# resolved dependency graph of the branch head from the build and in mode=history to find the commits of older line
-# branches that the branch head lacks.
-# Hue publishes no packages and keeps its Arenadata version only in branch and tag names, so its ADRM repository
-# settings turn off the publication check (mode=check), the version inspection (mode=inspect) and the dependency
-# inventory (mode=dependencies). ADRM dispatches this wrapper in mode=history once older line branches of the
-# template exist. The inputs below are the common ADRM dispatch contract and stay complete.
-# The reusable workflow is pinned to a commit SHA of arenadata/adrm-checks (main).
+# SPDX-License-Identifier: Apache-2.0
+
+# Hue has no Maven publication or root build version. Enable only history in ADRM.
 name: Release readiness
 run-name: ${{ inputs.mode == 'inspect' && 'line' || inputs.mode == 'dependencies' && 'dependencies' || inputs.mode == 'history' && 'history' || 'publication' }} / ${{ inputs.request_id }}
 on:
@@ -27,7 +20,6 @@ on:
 
 permissions:
   contents: read
-  packages: read
 concurrency:
   group: ${{ inputs.mode == 'inspect' && 'line' || inputs.mode == 'dependencies' && 'dependencies' || inputs.mode == 'history' && 'history' || 'publication' }}-${{ inputs.request_id }}
   cancel-in-progress: false
