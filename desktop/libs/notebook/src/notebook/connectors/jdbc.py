@@ -15,8 +15,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
 import sys
+import logging
 from builtins import object
 
 from django.utils.translation import gettext as _
@@ -93,23 +93,62 @@ class JdbcApi(Api):
 
     if self.db is None or not self.db.test_connection(throw_exception='password' not in properties):
       if 'password' in properties:
-        user = self.user.username
-        props['properties'] = {'user': user}
-        impersonation_property = self.options.get('impersonation_property')
-        self.db = API_CACHE[self.cache_key] = Jdbc(self.options['driver'], self.options['url'], user, properties.pop('password'),
-                                                   impersonation_property=impersonation_property, impersonation_user=user,
-                                                   java_home=self.java_home)
-        self.db.test_connection(throw_exception=True)
+        props['properties'] = {'user': self.user.username}
+        self._login_from_the_form(properties.pop('password'))
 
     if self.db is None:
       raise AuthenticationRequired()
 
     return props
 
+  def _jdbc_of_the_form(self, password):
+    """The connection of the form: the login and the impersonation are the user of Hue."""
+    user = self.user.username
+    return Jdbc(self.options['driver'], self.options['url'], user, password,
+                impersonation_property=self.options.get('impersonation_property'), impersonation_user=user,
+                java_home=self.java_home)
+
+  def _check_the_form(self):
+    """What an interpreter asks before it takes a password of the form. Nothing by default."""
+
+  def _login_from_the_form(self, password):
+    """The connection of the form is kept for this interpreter and user only when the engine takes
+    the password. One that is refused stops its gateway: nothing keeps it."""
+    self._check_the_form()
+    candidate = self._jdbc_of_the_form(password)
+    try:
+      candidate.test_connection(throw_exception=True)
+    except BaseException:
+      try:
+        candidate.shutdown()
+      except Exception:
+        LOG.warning("The gateway of a refused connection of the form could not be stopped")
+      raise
+    self.db = API_CACHE[self.cache_key] = candidate
+
+  @staticmethod
+  def _password_of_the_session(notebook, snippet):
+    """The password the editor carries in the session of the snippet, None when there is none.
+
+    The editor keeps what the user typed in the form in the session of the request and sends it
+    with every execute. A server process that answered no form has no connection of its own: another
+    gunicorn worker, another replica, or the same worker after gunicorn recycled it. It takes the
+    password from there."""
+    for session in notebook.get('sessions') or []:
+      if session.get('type') != snippet['type']:
+        continue
+      for prop in session.get('properties') or []:
+        if isinstance(prop, dict) and prop.get('name') == 'password':
+          return prop.get('value')
+    return None
+
   @query_error_handler
   def execute(self, notebook, snippet):
     if self.db is None:
-      raise AuthenticationRequired()
+      password = self._password_of_the_session(notebook, snippet)
+      if password is None:
+        raise AuthenticationRequired()
+      self._login_from_the_form(password)
 
     data, description = query_and_fetch(self.db, snippet['statement'], self.row_limit)
     has_result_set = data is not None

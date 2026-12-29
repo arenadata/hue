@@ -40,6 +40,18 @@ class TestJdbcApiStarrocks(TestCase):
     api.db = MagicMock()
     return api
 
+  def test_execute_takes_the_password_of_the_session_on_a_cold_cache(self):
+    """The StarRocks connector follows the JDBC interface: a worker without an entry logs in from the session."""
+    options = {'url': 'jdbc:mysql://starrocks:9030/', 'driver': 'com.mysql.cj.jdbc.Driver'}
+    session = {'type': 'starrocks', 'id': None, 'properties': [{'name': 'password', 'value': 'pw-1'}]}
+    with patch.dict('notebook.connectors.jdbc.API_CACHE', clear=True):
+      with patch('notebook.connectors.jdbc.Jdbc') as jdbc:
+        jdbc.return_value.test_connection.return_value = True
+        api = JdbcApiStarrocks(self.user, interpreter={'options': options, 'name': 'starrocks'})
+        api.execute({'sessions': [session]}, {'type': 'starrocks', 'statement': 'SELECT 1'})
+        assert api.db is jdbc.return_value
+        assert jdbc.call_args[0][2:4] == ('hue_test', 'pw-1')
+
   def test_show_catalogs_default(self):
     assert self._make_api().show_catalogs is True
 
@@ -136,7 +148,9 @@ class TestStarrocksAssist(TestCase):
     self.assist = StarrocksAssist(self.db)
 
   def test_get_catalogs(self):
-    with patch('notebook.connectors.jdbc_starrocks.query_and_fetch', return_value=([['default_catalog'], ['hive_catalog'], ['information_schema']], None)):
+    fetch = patch('notebook.connectors.jdbc_starrocks.query_and_fetch',
+                   return_value=([['default_catalog'], ['hive_catalog'], ['information_schema']], None))
+    with fetch:
       result = self.assist.get_catalogs()
       assert result == ['default_catalog', 'hive_catalog']
 
@@ -173,7 +187,9 @@ class TestStarrocksAssist(TestCase):
       assert result == [{'name': 'table1', 'type': 'Table', 'comment': ''}]
 
   def test_get_columns_full(self):
-    with patch('notebook.connectors.jdbc_starrocks.query_and_fetch', return_value=([['id', 'int', 'primary key'], ['name', 'varchar', '']], None)) as mock_qaf:
+    fetch = patch('notebook.connectors.jdbc_starrocks.query_and_fetch',
+                   return_value=([['id', 'int', 'primary key'], ['name', 'varchar', '']], None))
+    with fetch as mock_qaf:
       result = self.assist.get_columns_full('hive_catalog', 'my_db', 'my_table')
       mock_qaf.assert_called_once_with(
         self.db,

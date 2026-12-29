@@ -20,6 +20,7 @@ from collections import OrderedDict
 from unittest.mock import Mock, patch
 
 import pytest
+from django.test import RequestFactory, TestCase
 from django.test.client import Client
 from django.urls import reverse
 
@@ -33,9 +34,9 @@ from desktop.lib.test_utils import add_permission, grant_access
 from desktop.metrics import num_of_queries
 from desktop.models import Directory, Document, Document2
 from hadoop import cluster as originalCluster
-from notebook.api import _historify
+from notebook.api import _execute_notebook, _historify
 from notebook.conf import ENABLE_ALL_INTERPRETERS, INTERPRETERS, INTERPRETERS_SHOWN_ON_WHEEL, get_ordered_interpreters
-from notebook.connectors.base import Api, Notebook, QueryError, QueryExpired
+from notebook.connectors.base import Api, AuthenticationRequired, Notebook, QueryError, QueryExpired
 from notebook.decorators import api_error_handler
 from useradmin.models import User
 
@@ -1088,3 +1089,61 @@ class TestPrivateURLPatterns():
     # Test with special characters in the database, table, column, and nested field names
     response = self.client.post('/notebook/api/sample/test_db:-$@test/test_table:-$@test/test_column:-$@test/test_nested:-$@test/')
     assert response.status_code == 200
+
+
+class TestExecuteSessionsInHistory(TestCase):
+  """The sessions of the request carry the password of a form: a failed execute must not write them into the history."""
+
+  def setUp(self):
+    self.client = make_logged_in_client(username="form_user", groupname="default", recreate=True, is_superuser=False)
+    self.user = User.objects.get(username="form_user")
+    self.request = RequestFactory().post('/', {})
+    self.request.user = self.user
+    self.notebook = {
+      'id': None, 'uuid': None, 'parentSavedQueryUuid': None, 'type': 'hive', 'name': 'A query with a form session',
+      'isSaved': False, 'isManaged': False, 'description': '', 'selectedSnippet': 'hive',
+      'sessions': [{'type': 'hive', 'id': None, 'properties': [{'name': 'password', 'value': 'sentinel-pw'}]}],
+      'snippets': [{
+        'id': '2b7d1f46-17a0-30af-efeb-33d4c29b1055', 'type': 'hive', 'status': 'running', 'statement': 'SELECT 1',
+        'statementRaw': 'SELECT 1', 'properties': {'settings': [], 'variables': [], 'files': [], 'functions': []},
+        'result': {}, 'lastExecuted': 0, 'database': 'default',
+      }],
+    }
+    self.snippet = self.notebook['snippets'][0]
+
+  def _history_data(self):
+    return json.dumps([d.data for d in Document2.objects.filter(is_history=True)])
+
+  def _execute_with(self, api):
+    with patch('notebook.api.get_api') as get_api:
+      get_api.return_value = api
+      return _execute_notebook(self.request, self.notebook, self.snippet)
+
+  def _execute_receives_the_password(self, notebook, snippet):
+    """The side effect of the api: what the interpreter is given carries the password, as in a request."""
+    assert 'sentinel-pw' in json.dumps(notebook['sessions'])
+    raise QueryError('boom')
+
+  def test_a_query_error_leaves_the_password_out_of_the_history(self):
+    api = Mock(execute=Mock(side_effect=self._execute_receives_the_password))
+    with pytest.raises(QueryError):
+      self._execute_with(api)
+    assert Document2.objects.filter(is_history=True).count() == 1
+    assert 'sentinel-pw' not in self._history_data()
+
+  def test_an_authentication_failure_leaves_the_password_out_of_the_history(self):
+    api = Mock(execute=Mock(side_effect=AuthenticationRequired('')))
+    with pytest.raises(AuthenticationRequired):
+      self._execute_with(api)
+    assert Document2.objects.filter(is_history=True).count() == 1
+    assert 'sentinel-pw' not in self._history_data()
+
+  def test_a_success_leaves_the_password_out_of_the_history_and_keeps_the_result(self):
+    result = {'has_more': False, 'data': [['1']], 'meta': [{'name': '1', 'type': 'int', 'comment': ''}], 'type': 'table'}
+    api = Mock(execute=Mock(return_value={'sync': True, 'has_result_set': True, 'result': result}),
+               close_statement=Mock(return_value=None))
+    response = self._execute_with(api)
+    assert response['status'] == 0
+    assert response['result']['data'] == [['1']]
+    assert Document2.objects.filter(is_history=True).count() == 1
+    assert 'sentinel-pw' not in self._history_data()
